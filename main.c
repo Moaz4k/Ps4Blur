@@ -1,0 +1,208 @@
+// blur_screen.prx - GoldHEN plugin
+// Hold L1 + L2 + R1 + R2 together => whole screen turns into a very strong blur.
+// Release any of the four buttons => picture is back on the next frame.
+//
+// NOTE: written against the GoldHEN Plugins SDK / GoldHEN_Plugins_Repository conventions
+// (plugin_load / plugin_unload, HOOK_INIT / HOOK32 / HOOK_CONTINUE). The GitHub workflow
+// prints the SDK headers and a reference plugin into the build log so these can be
+// adjusted quickly if your SDK version names something differently.
+
+#include <stdint.h>
+#include <string.h>
+#include <Common.h>
+#include <GoldHEN.h>
+#include <orbis/libkernel.h>
+#if defined(__has_include)
+#if __has_include(<plugin_common.h>)
+#include <plugin_common.h>
+#elif __has_include("plugin_common.h")
+#include "plugin_common.h"
+#endif
+#endif
+
+attr_public const char *g_pluginName = "blur_screen";
+attr_public const char *g_pluginDesc = "Hold L1+L2+R1+R2 to blur the whole screen";
+attr_public const char *g_pluginAuth = "user";
+attr_public uint32_t g_pluginVersion = 0x00000100; // 1.00
+
+// ------------------------------------------------------------------
+// Strength settings. Blur block = BLOCK_TX x BLOCK_TY micro tiles (8x8 px each).
+// 16 x 8 tiles = 128 x 64 pixel blocks => about 15 x 17 colour cells on a 1080p
+// screen, so you can barely see anything. Make them bigger for even less detail.
+// ------------------------------------------------------------------
+#define BLOCK_TX 16
+#define BLOCK_TY 8
+#define DARKEN   200   // 256 = no darkening, lower = darker blur
+
+#define BTN_L2 0x00000100u
+#define BTN_R2 0x00000200u
+#define BTN_L1 0x00000400u
+#define BTN_R1 0x00000800u
+#define COMBO  (BTN_L1 | BTN_L2 | BTN_R1 | BTN_R2)
+
+typedef struct {
+    int32_t pixelFormat;
+    int32_t tilingMode;   // 0 = tiled (8x8 micro tiles), 1 = linear
+    int32_t aspectRatio;
+    uint32_t width, height, pixelPitch;
+    uint64_t reserved[2];
+} VoBufAttr;
+
+#define MAX_BUFS 16
+static void *g_bufs[MAX_BUFS];
+static VoBufAttr g_attr;
+static int g_numBufs = 0;
+static volatile int g_blur = 0;
+
+HOOK_INIT(sceVideoOutRegisterBuffers);
+HOOK_INIT(sceVideoOutSubmitFlip);
+HOOK_INIT(scePadReadState);
+HOOK_INIT(scePadRead);
+
+// ---------------------------------------------------------------- blur
+static inline uint32_t pack_avg(uint64_t b, uint64_t g, uint64_t r, uint64_t a, uint32_t n)
+{
+    b = (b / n) * DARKEN >> 8;
+    g = (g / n) * DARKEN >> 8;
+    r = (r / n) * DARKEN >> 8;
+    a = a / n;
+    return (uint32_t)(b | (g << 8) | (r << 16) | (a << 24));
+}
+
+static inline void accumulate(uint32_t v, uint64_t *b, uint64_t *g, uint64_t *r, uint64_t *a)
+{
+    *b += v & 0xFF;
+    *g += (v >> 8) & 0xFF;
+    *r += (v >> 16) & 0xFF;
+    *a += v >> 24;
+}
+
+static void blur_tiled(uint32_t *px)
+{
+    const uint32_t tilesX = (g_attr.pixelPitch + 7) / 8;
+    const uint32_t tilesY = (g_attr.height + 7) / 8;
+    for (uint32_t by = 0; by < tilesY; by += BLOCK_TY) {
+        const uint32_t ye = (by + BLOCK_TY < tilesY) ? by + BLOCK_TY : tilesY;
+        for (uint32_t bx = 0; bx < tilesX; bx += BLOCK_TX) {
+            const uint32_t xe = (bx + BLOCK_TX < tilesX) ? bx + BLOCK_TX : tilesX;
+            uint64_t b = 0, g = 0, r = 0, a = 0;
+            uint32_t n = 0;
+            for (uint32_t ty = by; ty < ye; ty++)
+                for (uint32_t tx = bx; tx < xe; tx++) {
+                    const uint32_t *t = px + ((size_t)ty * tilesX + tx) * 64;
+                    for (int i = 0; i < 64; i += 4) { accumulate(t[i], &b, &g, &r, &a); n++; }
+                }
+            const uint32_t out = pack_avg(b, g, r, a, n);
+            for (uint32_t ty = by; ty < ye; ty++)
+                for (uint32_t tx = bx; tx < xe; tx++) {
+                    uint32_t *t = px + ((size_t)ty * tilesX + tx) * 64;
+                    for (int i = 0; i < 64; i++) t[i] = out;
+                }
+        }
+    }
+}
+
+static void blur_linear(uint32_t *px)
+{
+    const uint32_t bw = BLOCK_TX * 8, bh = BLOCK_TY * 8;
+    const uint32_t w = g_attr.width, h = g_attr.height, pitch = g_attr.pixelPitch;
+    for (uint32_t y = 0; y < h; y += bh) {
+        const uint32_t ye = (y + bh < h) ? y + bh : h;
+        for (uint32_t x = 0; x < w; x += bw) {
+            const uint32_t xe = (x + bw < w) ? x + bw : w;
+            uint64_t b = 0, g = 0, r = 0, a = 0;
+            uint32_t n = 0;
+            for (uint32_t j = y; j < ye; j += 2)
+                for (uint32_t i = x; i < xe; i += 4) { accumulate(px[(size_t)j * pitch + i], &b, &g, &r, &a); n++; }
+            const uint32_t out = pack_avg(b, g, r, a, n);
+            for (uint32_t j = y; j < ye; j++)
+                for (uint32_t i = x; i < xe; i++) px[(size_t)j * pitch + i] = out;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- hooks
+static void update_combo(const uint32_t *buttons)
+{
+    g_blur = ((*buttons & COMBO) == COMBO);
+}
+
+int32_t scePadReadState_hook(int32_t handle, void *data)
+{
+    int32_t r = HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
+    if (r == 0 && data) update_combo((const uint32_t *)data); // first u32 = buttons
+    return r;
+}
+
+int32_t scePadRead_hook(int32_t handle, void *data, int32_t count)
+{
+    int32_t r = HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, count);
+    if (r > 0 && data) update_combo((const uint32_t *)data); // newest sample first
+    return r;
+}
+
+int32_t sceVideoOutRegisterBuffers_hook(int32_t h, int32_t start, void *const *addrs,
+                                        int32_t num, const VoBufAttr *attr)
+{
+    if (addrs && attr) {
+        g_attr = *attr;
+        for (int i = 0; i < num && (start + i) < MAX_BUFS; i++) g_bufs[start + i] = addrs[i];
+        if (start + num > g_numBufs) g_numBufs = start + num;
+    }
+    return HOOK_CONTINUE(sceVideoOutRegisterBuffers,
+        int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoBufAttr *),
+        h, start, addrs, num, attr);
+}
+
+int32_t sceVideoOutSubmitFlip_hook(int32_t h, int32_t index, uint32_t mode, int64_t arg)
+{
+    if (g_blur && index >= 0 && index < g_numBufs && g_bufs[index]) {
+        // 10-bit formats (A2R10G10B10) are skipped: byte averaging would corrupt colours.
+        const uint32_t fmt = (uint32_t)g_attr.pixelFormat;
+        if (fmt != 0x88060000u && fmt != 0x88740000u) {
+            if (g_attr.tilingMode == 0) blur_tiled((uint32_t *)g_bufs[index]);
+            else                        blur_linear((uint32_t *)g_bufs[index]);
+        }
+    }
+    return HOOK_CONTINUE(sceVideoOutSubmitFlip,
+        int32_t (*)(int32_t, int32_t, uint32_t, int64_t), h, index, mode, arg);
+}
+
+// ---------------------------------------------------------------- plugin entry
+int32_t attr_public plugin_load(int32_t argc, const char *argv[])
+{
+    final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
+    final_printf("[GoldHEN] Plugin Author(s): %s\n", g_pluginAuth);
+
+    HOOK32(sceVideoOutRegisterBuffers);
+    HOOK32(sceVideoOutSubmitFlip);
+    HOOK32(scePadReadState);
+    HOOK32(scePadRead);
+    return 0;
+}
+
+int32_t attr_public plugin_unload(int32_t argc, const char *argv[])
+{
+    final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
+    UNHOOK(sceVideoOutRegisterBuffers);
+    UNHOOK(sceVideoOutSubmitFlip);
+    UNHOOK(scePadReadState);
+    UNHOOK(scePadRead);
+    return 0;
+}
+
+#ifdef __cplusplus
+extern "C"
+#endif
+int32_t attr_module_hidden module_start(size_t argc, const void *args)
+{
+    return 0;
+}
+
+#ifdef __cplusplus
+extern "C"
+#endif
+int32_t attr_module_hidden module_stop(size_t argc, const void *args)
+{
+    return 0;
+}
