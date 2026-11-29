@@ -117,7 +117,7 @@ jobs:
           ls "$OO_PS4_TOOLCHAIN/lib" | head -n 80
           echo "######## BUILD ########"
           make clean || true
-          make DEBUG=0 PRINTF=1
+          make DEBUG=0 PRINTF=1 O_FLAG=-O2
           echo "Built files:"
           find "$HOME/plugins_repo" -name 'blur_screen*' -type f
 
