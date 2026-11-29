@@ -1,11 +1,6 @@
 // blur_screen.prx - GoldHEN plugin
 // Hold L1 + L2 + R1 + R2 together => whole screen turns into a very strong blur.
 // Release any of the four buttons => picture is back on the next frame.
-//
-// NOTE: written against the GoldHEN Plugins SDK / GoldHEN_Plugins_Repository conventions
-// (plugin_load / plugin_unload, HOOK_INIT / HOOK32 / HOOK_CONTINUE). The GitHub workflow
-// prints the SDK headers and a reference plugin into the build log so these can be
-// adjusted quickly if your SDK version names something differently.
 
 #include <stdint.h>
 #include <string.h>
@@ -13,12 +8,11 @@
 #include <GoldHEN.h>
 #include <orbis/libkernel.h>
 #if defined(__has_include)
-#if __has_include(<plugin_common.h>)
-#include <plugin_common.h>
-#elif __has_include("plugin_common.h")
+#if __has_include(<Syscall.h>)
+#include <Syscall.h>
+#endif
+#endif
 #include "plugin_common.h"
-#endif
-#endif
 
 attr_public const char *g_pluginName = "blur_screen";
 attr_public const char *g_pluginDesc = "Hold L1+L2+R1+R2 to blur the whole screen";
@@ -26,13 +20,14 @@ attr_public const char *g_pluginAuth = "user";
 attr_public uint32_t g_pluginVersion = 0x00000100; // 1.00
 
 // ------------------------------------------------------------------
-// Strength settings. Blur block = BLOCK_TX x BLOCK_TY micro tiles (8x8 px each).
-// 16 x 8 tiles = 128 x 64 pixel blocks => about 15 x 17 colour cells on a 1080p
-// screen, so you can barely see anything. Make them bigger for even less detail.
+// Strength. Blur block = BLOCK_TX x BLOCK_TY micro tiles (8x8 px each).
+// 16 x 8 tiles = 128 x 64 pixel blocks => about 15 x 17 colour cells on 1080p,
+// so you can barely see anything. Bigger numbers = even less detail.
+// DARKEN: 256 = no darkening, lower = darker.
 // ------------------------------------------------------------------
 #define BLOCK_TX 16
 #define BLOCK_TY 8
-#define DARKEN   200   // 256 = no darkening, lower = darker blur
+#define DARKEN   200
 
 #define BTN_L2 0x00000100u
 #define BTN_R2 0x00000200u
@@ -54,6 +49,13 @@ static VoBufAttr g_attr;
 static int g_numBufs = 0;
 static volatile int g_blur = 0;
 
+// The SDK's HOOK() macro takes the *address* of the function from a variable that has
+// the function's name, so we resolve the real addresses ourselves (by NID) into these.
+static uint64_t sceVideoOutRegisterBuffers = 0;
+static uint64_t sceVideoOutSubmitFlip = 0;
+static uint64_t scePadReadState = 0;
+static uint64_t scePadRead = 0;
+
 HOOK_INIT(sceVideoOutRegisterBuffers);
 HOOK_INIT(sceVideoOutSubmitFlip);
 HOOK_INIT(scePadReadState);
@@ -62,9 +64,9 @@ HOOK_INIT(scePadRead);
 // ---------------------------------------------------------------- blur
 static inline uint32_t pack_avg(uint64_t b, uint64_t g, uint64_t r, uint64_t a, uint32_t n)
 {
-    b = (b / n) * DARKEN >> 8;
-    g = (g / n) * DARKEN >> 8;
-    r = (r / n) * DARKEN >> 8;
+    b = ((b / n) * DARKEN) >> 8;
+    g = ((g / n) * DARKEN) >> 8;
+    r = ((r / n) * DARKEN) >> 8;
     a = a / n;
     return (uint32_t)(b | (g << 8) | (r << 16) | (a << 24));
 }
@@ -137,7 +139,7 @@ int32_t scePadReadState_hook(int32_t handle, void *data)
 int32_t scePadRead_hook(int32_t handle, void *data, int32_t count)
 {
     int32_t r = HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, count);
-    if (r > 0 && data) update_combo((const uint32_t *)data); // newest sample first
+    if (r > 0 && data) update_combo((const uint32_t *)data); // first sample
     return r;
 }
 
@@ -168,41 +170,57 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t h, int32_t index, uint32_t mode, int6
         int32_t (*)(int32_t, int32_t, uint32_t, int64_t), h, index, mode, arg);
 }
 
+// ---------------------------------------------------------------- address lookup
+static uint64_t find_symbol(const char *lib, const char *libpath, const char *nid)
+{
+    int h = 0;
+    uint64_t addr = 0;
+    if (sys_dynlib_load_prx(lib, &h) != 0 || h == 0) {
+        h = 0;
+        if (sys_dynlib_load_prx(libpath, &h) != 0 || h == 0) return 0;
+    }
+    if (sys_dynlib_dlsym(h, nid, &addr) != 0) return 0;
+    return addr;
+}
+
 // ---------------------------------------------------------------- plugin entry
 int32_t attr_public plugin_load(int32_t argc, const char *argv[])
 {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     final_printf("[GoldHEN] Plugin Author(s): %s\n", g_pluginAuth);
 
-    HOOK32(sceVideoOutRegisterBuffers);
-    HOOK32(sceVideoOutSubmitFlip);
-    HOOK32(scePadReadState);
-    HOOK32(scePadRead);
+    sceVideoOutRegisterBuffers = find_symbol("libSceVideoOut.sprx", "/system/common/lib/libSceVideoOut.sprx", "w3BY+tAEiQY");
+    sceVideoOutSubmitFlip      = find_symbol("libSceVideoOut.sprx", "/system/common/lib/libSceVideoOut.sprx", "U46NwOiJpys");
+    scePadReadState            = find_symbol("libScePad.sprx", "/system/common/lib/libScePad.sprx", "YndgXqQVV7c");
+    scePadRead                 = find_symbol("libScePad.sprx", "/system/common/lib/libScePad.sprx", "q1cHNfGycLI");
+
+    final_printf("[blur_screen] addrs: reg=%lx flip=%lx padstate=%lx padread=%lx\n",
+                 (unsigned long)sceVideoOutRegisterBuffers, (unsigned long)sceVideoOutSubmitFlip,
+                 (unsigned long)scePadReadState, (unsigned long)scePadRead);
+
+    if (sceVideoOutRegisterBuffers) HOOK(sceVideoOutRegisterBuffers);
+    if (sceVideoOutSubmitFlip)      HOOK(sceVideoOutSubmitFlip);
+    if (scePadReadState)            HOOK(scePadReadState);
+    if (scePadRead)                 HOOK(scePadRead);
     return 0;
 }
 
 int32_t attr_public plugin_unload(int32_t argc, const char *argv[])
 {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
-    UNHOOK(sceVideoOutRegisterBuffers);
-    UNHOOK(sceVideoOutSubmitFlip);
-    UNHOOK(scePadReadState);
-    UNHOOK(scePadRead);
+    if (sceVideoOutRegisterBuffers) UNHOOK(sceVideoOutRegisterBuffers);
+    if (sceVideoOutSubmitFlip)      UNHOOK(sceVideoOutSubmitFlip);
+    if (scePadReadState)            UNHOOK(scePadReadState);
+    if (scePadRead)                 UNHOOK(scePadRead);
     return 0;
 }
 
-#ifdef __cplusplus
-extern "C"
-#endif
-int32_t attr_module_hidden module_start(size_t argc, const void *args)
+s32 attr_module_hidden module_start(s64 argc, const void *args)
 {
     return 0;
 }
 
-#ifdef __cplusplus
-extern "C"
-#endif
-int32_t attr_module_hidden module_stop(size_t argc, const void *args)
+s32 attr_module_hidden module_stop(s64 argc, const void *args)
 {
     return 0;
 }
