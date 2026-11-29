@@ -106,17 +106,10 @@ jobs:
       - name: Build blur_screen.prx
         run: |
           cd "$HOME/plugins_repo/plugin_src/blur_screen"
-          echo "######## TEMPLATE MAKEFILE ########"
-          cat Makefile
-          echo "######## REFERENCE PLUGIN SOURCE ########"
-          cat "$HOME/plugins_repo/plugin_src/plugin_template/source/main.c" || true
-          echo "######## SDK HEADERS ########"
-          ls "$GOLDHEN_SDK/include"
-          grep -rn "define HOOK\|HOOK_INIT\|HOOK_CONTINUE\|UNHOOK\|Detour_Detour\|sys_dynlib" "$GOLDHEN_SDK/include" | head -n 80
-          echo "######## TOOLCHAIN LIBS ########"
-          ls "$OO_PS4_TOOLCHAIN/lib" | head -n 80
-          echo "######## BUILD ########"
+          # The Makefile does not create its output folders, so create them first.
+          mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
           make clean || true
+          mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
           make DEBUG=0 PRINTF=1 O_FLAG=-O2
           echo "Built files:"
           find "$HOME/plugins_repo" -name 'blur_screen*' -type f
