@@ -2,6 +2,7 @@
 // Hold L1 + L2 + R1 + R2 together => whole screen turns into a very strong blur.
 // Release any of the four buttons => picture is back on the next frame.
 
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <Common.h>
@@ -123,10 +124,23 @@ static void blur_linear(uint32_t *px)
     }
 }
 
+// ---------------------------------------------------------------- diagnostics (on-screen notifications)
+static volatile int g_seenPad = 0, g_seenReg = 0, g_seenFlip = 0, g_lastCombo = 0;
+
+static void note(const char *m)
+{
+    char b[160];
+    snprintf(b, sizeof(b), "blur_screen: %s", m);
+    NotifyStatic(TEX_ICON_SYSTEM, b);
+}
+
 // ---------------------------------------------------------------- hooks
 static void update_combo(const uint32_t *buttons)
 {
+    if (!g_seenPad) { g_seenPad = 1; note("pad hook is working"); }
     g_blur = ((*buttons & COMBO) == COMBO);
+    if (g_blur && !g_lastCombo) note("L1+L2+R1+R2 detected");
+    g_lastCombo = g_blur;
 }
 
 int32_t scePadReadState_hook(int32_t handle, void *data)
@@ -150,6 +164,13 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t h, int32_t start, void *const *a
         g_attr = *attr;
         for (int i = 0; i < num && (start + i) < MAX_BUFS; i++) g_bufs[start + i] = addrs[i];
         if (start + num > g_numBufs) g_numBufs = start + num;
+        if (!g_seenReg) {
+            g_seenReg = 1;
+            char m[128];
+            snprintf(m, sizeof(m), "buffers %ux%u fmt=%x tile=%d", (unsigned)attr->width,
+                     (unsigned)attr->height, (unsigned)attr->pixelFormat, (int)attr->tilingMode);
+            note(m);
+        }
     }
     return HOOK_CONTINUE(sceVideoOutRegisterBuffers,
         int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoBufAttr *),
@@ -158,6 +179,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t h, int32_t start, void *const *a
 
 int32_t sceVideoOutSubmitFlip_hook(int32_t h, int32_t index, uint32_t mode, int64_t arg)
 {
+    if (!g_seenFlip) { g_seenFlip = 1; note("flip hook is working"); }
     if (g_blur && index >= 0 && index < g_numBufs && g_bufs[index]) {
         // 10-bit formats (A2R10G10B10) are skipped: byte averaging would corrupt colours.
         const uint32_t fmt = (uint32_t)g_attr.pixelFormat;
@@ -202,6 +224,14 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (sceVideoOutSubmitFlip)      HOOK(sceVideoOutSubmitFlip);
     if (scePadReadState)            HOOK(scePadReadState);
     if (scePadRead)                 HOOK(scePadRead);
+
+    {
+        char m[128];
+        snprintf(m, sizeof(m), "loaded. found reg=%d flip=%d padstate=%d padread=%d",
+                 sceVideoOutRegisterBuffers != 0, sceVideoOutSubmitFlip != 0,
+                 scePadReadState != 0, scePadRead != 0);
+        note(m);
+    }
     return 0;
 }
 
