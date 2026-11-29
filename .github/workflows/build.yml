@@ -67,7 +67,6 @@ jobs:
           LINK=$(find "$HOME/oo_ext" -name link.x | head -n1)
           if [ -z "$LINK" ]; then echo "link.x not found - toolchain layout unexpected"; find "$HOME/oo_ext" -maxdepth 3; exit 1; fi
           TC=$(dirname "$LINK")
-          # link.x normally lives at the toolchain root
           echo "OO_PS4_TOOLCHAIN=$TC" >> "$GITHUB_ENV"
           echo "Toolchain root: $TC"
           ls "$TC"
@@ -86,14 +85,22 @@ jobs:
           git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_Repository "$HOME/plugins_repo"
           cd "$HOME/plugins_repo"
           ls plugin_src
-          # Use an existing small plugin as the template for the Makefile.
-          TEMPLATE=plugin_src/fliprate_remover
+          # Find your source file wherever you uploaded it (main.c or blur_screen.c, any folder).
+          SRC=$(grep -rl --include='*.c' 'blur_screen' "$GITHUB_WORKSPACE" 2>/dev/null | grep -v '/\.github/' | head -n1)
+          if [ -z "$SRC" ]; then
+            echo "Could not find your plugin source (.c file containing 'blur_screen') in the repo. Files in repo:"
+            find "$GITHUB_WORKSPACE" -not -path '*/.git/*' -type f
+            exit 1
+          fi
+          echo "Using source file: $SRC"
+          # Use the official template plugin for the Makefile.
+          TEMPLATE=plugin_src/plugin_template
           mkdir -p plugin_src/blur_screen
           cp -r "$TEMPLATE"/. plugin_src/blur_screen/
           rm -rf plugin_src/blur_screen/source
           mkdir -p plugin_src/blur_screen/source
-          cp "$GITHUB_WORKSPACE/blur_screen/source/main.c" plugin_src/blur_screen/source/main.c
-          sed -i 's/fliprate_remover/blur_screen/g' plugin_src/blur_screen/Makefile
+          cp "$SRC" plugin_src/blur_screen/source/main.c
+          sed -i 's/plugin_template/blur_screen/g' plugin_src/blur_screen/Makefile
           echo "===== template Makefile (for debugging) ====="
           cat plugin_src/blur_screen/Makefile
           echo "===== reference plugin source (for debugging) ====="
