@@ -101,22 +101,20 @@ jobs:
           mkdir -p plugin_src/blur_screen/source
           cp "$SRC" plugin_src/blur_screen/source/main.c
           sed -i 's/plugin_template/blur_screen/g' plugin_src/blur_screen/Makefile
-          echo "===== template Makefile (for debugging) ====="
-          cat plugin_src/blur_screen/Makefile
-          echo "===== reference plugin source (for debugging) ====="
-          cat "$TEMPLATE/source/main.c" || true
-
-      - name: Print SDK hook headers (debug)
-        run: |
-          cd "$GOLDHEN_SDK/include"
-          ls
-          grep -rn "define HOOK\|HOOK_INIT\|HOOK_CONTINUE\|UNHOOK\|Detour_Detour\|sys_dynlib" . | head -n 80
-          echo "===== libs available in toolchain ====="
-          ls "$OO_PS4_TOOLCHAIN/lib" | head -n 80
 
       - name: Build blur_screen.prx
         run: |
           cd "$HOME/plugins_repo/plugin_src/blur_screen"
+          echo "######## TEMPLATE MAKEFILE ########"
+          cat Makefile
+          echo "######## REFERENCE PLUGIN SOURCE ########"
+          cat "$HOME/plugins_repo/plugin_src/plugin_template/source/main.c" || true
+          echo "######## SDK HEADERS ########"
+          ls "$GOLDHEN_SDK/include"
+          grep -rn "define HOOK\|HOOK_INIT\|HOOK_CONTINUE\|UNHOOK\|Detour_Detour\|sys_dynlib" "$GOLDHEN_SDK/include" | head -n 80
+          echo "######## TOOLCHAIN LIBS ########"
+          ls "$OO_PS4_TOOLCHAIN/lib" | head -n 80
+          echo "######## BUILD ########"
           make clean || true
           make DEBUG=0 PRINTF=1
           echo "Built files:"
