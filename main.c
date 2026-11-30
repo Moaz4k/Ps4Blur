@@ -193,16 +193,31 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t h, int32_t index, uint32_t mode, int6
 }
 
 // ---------------------------------------------------------------- address lookup
-static uint64_t find_symbol(const char *lib, const char *libpath, const char *nid)
+static int g_loadrc[4] = {0, 0, 0, 0};   // diagnostics: load_prx return codes
+
+static int try_dlsym(int h, const char *name, uint64_t *out)
 {
-    int h = 0;
-    uint64_t addr = 0;
-    if (sys_dynlib_load_prx(lib, &h) != 0 || h == 0) {
-        h = 0;
-        if (sys_dynlib_load_prx(libpath, &h) != 0 || h == 0) return 0;
-    }
-    if (sys_dynlib_dlsym(h, nid, &addr) != 0) return 0;
-    return addr;
+    uint64_t a = 0;
+    if (sys_dynlib_dlsym(h, name, &a) == 0 && a != 0) { *out = a; return 1; }
+    return 0;
+}
+
+// Scans every module handle with every symbol-name format the PS4 uses.
+// Returns 0 = not found, 1 = plain name, 2 = bare NID, 3 = NID#X#Y.
+static int find_symbol(const char *plain, const char *nid, uint64_t *out)
+{
+    char buf[64];
+    for (int h = 1; h < 0x400; h++)
+        if (try_dlsym(h, plain, out)) return 1;
+    for (int h = 1; h < 0x400; h++)
+        if (try_dlsym(h, nid, out)) return 2;
+    for (int h = 1; h < 0x400; h++)
+        for (char x = 'A'; x <= 'P'; x++)
+            for (char y = 'A'; y <= 'P'; y++) {
+                snprintf(buf, sizeof(buf), "%s#%c#%c", nid, x, y);
+                if (try_dlsym(h, buf, out)) return 3;
+            }
+    return 0;
 }
 
 // ---------------------------------------------------------------- plugin entry
@@ -211,10 +226,19 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     final_printf("[GoldHEN] Plugin Author(s): %s\n", g_pluginAuth);
 
-    sceVideoOutRegisterBuffers = find_symbol("libSceVideoOut.sprx", "/system/common/lib/libSceVideoOut.sprx", "w3BY+tAEiQY");
-    sceVideoOutSubmitFlip      = find_symbol("libSceVideoOut.sprx", "/system/common/lib/libSceVideoOut.sprx", "U46NwOiJpys");
-    scePadReadState            = find_symbol("libScePad.sprx", "/system/common/lib/libScePad.sprx", "YndgXqQVV7c");
-    scePadRead                 = find_symbol("libScePad.sprx", "/system/common/lib/libScePad.sprx", "q1cHNfGycLI");
+    // Make sure both libraries are loaded (ignore errors: they may already be loaded).
+    {
+        int hv = 0, hp = 0;
+        g_loadrc[0] = sys_dynlib_load_prx("libSceVideoOut.sprx", &hv);
+        g_loadrc[1] = hv;
+        g_loadrc[2] = sys_dynlib_load_prx("libScePad.sprx", &hp);
+        g_loadrc[3] = hp;
+    }
+
+    int f_reg  = find_symbol("sceVideoOutRegisterBuffers", "w3BY+tAEiQY", &sceVideoOutRegisterBuffers);
+    int f_flip = find_symbol("sceVideoOutSubmitFlip",      "U46NwOiJpys", &sceVideoOutSubmitFlip);
+    int f_ps   = find_symbol("scePadReadState",            "YndgXqQVV7c", &scePadReadState);
+    int f_pr   = find_symbol("scePadRead",                 "q1cHNfGycLI", &scePadRead);
 
     final_printf("[blur_screen] addrs: reg=%lx flip=%lx padstate=%lx padread=%lx\n",
                  (unsigned long)sceVideoOutRegisterBuffers, (unsigned long)sceVideoOutSubmitFlip,
@@ -227,9 +251,11 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
 
     {
         char m[128];
-        snprintf(m, sizeof(m), "loaded. found reg=%d flip=%d padstate=%d padread=%d",
-                 sceVideoOutRegisterBuffers != 0, sceVideoOutSubmitFlip != 0,
-                 scePadReadState != 0, scePadRead != 0);
+        snprintf(m, sizeof(m), "loaded v2. reg=%d flip=%d padstate=%d padread=%d (0=missing)",
+                 f_reg, f_flip, f_ps, f_pr);
+        note(m);
+        snprintf(m, sizeof(m), "load_prx: video rc=%x h=%d, pad rc=%x h=%d",
+                 (unsigned)g_loadrc[0], g_loadrc[1], (unsigned)g_loadrc[2], g_loadrc[3]);
         note(m);
     }
     return 0;
