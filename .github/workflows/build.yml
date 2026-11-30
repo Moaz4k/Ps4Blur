@@ -114,7 +114,9 @@ jobs:
           # Three builds of the same source:
           #   blur_screen = full plugin, blur_pad = buttons only, blur_video = screen only (always blurred)
           #   blur_screen = the real plugin | blur_nohook = same, but installs no hooks (for testing)
-          for V in "blur_screen:" "blur_nohook:-DV_NOHOOK"; do
+          #   blur_hello = plugin_load does nothing at all
+          #   blur_bare = does nothing at all, no log, no thread
+          for V in "blur_screen:" "blur_nohook:-DV_NOHOOK" "blur_hello:-DV_HELLO" "blur_bare:-DV_BARE"; do
             NAME="${V%%:*}"; FLAGS="${V#*:}"
             if [ "$NAME" != "blur_screen" ]; then rm -rf "$NAME"; cp -r blur_screen "$NAME"; fi
             mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
@@ -126,7 +128,7 @@ jobs:
       - name: Collect the .prx
         run: |
           mkdir -p "$GITHUB_WORKSPACE/out"
-          for N in blur_screen blur_nohook; do
+          for N in blur_screen blur_nohook blur_hello blur_bare; do
             PRX=$(find "$HOME/plugins_repo/bin" -name "$N.prx" -type f | head -n1)
             if [ -z "$PRX" ]; then echo "$N.prx was not produced"; exit 1; fi
             cp "$PRX" "$GITHUB_WORKSPACE/out/$N.prx"
