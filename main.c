@@ -26,6 +26,10 @@ attr_public uint32_t g_pluginVersion = 0x00000100; // 1.00
 #define V_PAD_ONLY
 #define V_VIDEO_ONLY
 #endif
+// V_BARE = nothing at all: no logging, no thread, no extra imports.
+#ifdef V_BARE
+#define V_HELLO
+#endif
 
 // ------------------------------------------------------------------
 // Strength. Blur block = BLOCK_TX x BLOCK_TY micro tiles (8x8 px each).
@@ -131,7 +135,12 @@ static void blog_raw(const char *s)
     __sync_lock_release(&g_logLock);
 }
 
+#ifdef V_BARE
+#define BLOG(...) do { } while (0)
+#define my_proc_time() ((uint64_t)0)   // no extra kernel imports in the bare build
+#else
 #define BLOG(...) do { char _b[300]; snprintf(_b, sizeof(_b), __VA_ARGS__); blog_raw(_b); } while (0)
+#endif
 
 // ---------------------------------------------------------------- blur
 static inline uint32_t pack_avg(uint64_t b, uint64_t g, uint64_t r, uint64_t a, uint32_t n)
