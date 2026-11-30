@@ -20,6 +20,13 @@ attr_public const char *g_pluginDesc = "Hold L1+L2+R1+R2 to blur the whole scree
 attr_public const char *g_pluginAuth = "user";
 attr_public uint32_t g_pluginVersion = 0x00000100; // 1.00
 
+// Test-build switches (set by the workflow with -D flags):
+//   V_NOLOAD = don't call load_prx, V_NOHOOK = find functions but install no hooks.
+#ifdef V_NOHOOK
+#define V_PAD_ONLY
+#define V_VIDEO_ONLY
+#endif
+
 // ------------------------------------------------------------------
 // Strength. Blur block = BLOCK_TX x BLOCK_TY micro tiles (8x8 px each).
 // 16 x 8 tiles = 128 x 64 pixel blocks => about 15 x 17 colour cells on 1080p,
@@ -229,6 +236,7 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     final_printf("[GoldHEN] Plugin Author(s): %s\n", g_pluginAuth);
 
     // Make sure both libraries are loaded (ignore errors: they may already be loaded).
+#ifndef V_NOLOAD
     {
         int hv = 0, hp = 0;
         g_loadrc[0] = sys_dynlib_load_prx("libSceVideoOut.sprx", &hv);
@@ -236,6 +244,7 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
         g_loadrc[2] = sys_dynlib_load_prx("libScePad.sprx", &hp);
         g_loadrc[3] = hp;
     }
+#endif
 
     int f_reg  = find_symbol("sceVideoOutRegisterBuffers", "w3BY+tAEiQY", &sceVideoOutRegisterBuffers);
     int f_flip = find_symbol("sceVideoOutSubmitFlip",      "U46NwOiJpys", &sceVideoOutSubmitFlip);
