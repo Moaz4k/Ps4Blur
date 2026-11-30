@@ -48,7 +48,11 @@ typedef struct {
 static void *g_bufs[MAX_BUFS];
 static VoBufAttr g_attr;
 static int g_numBufs = 0;
+#ifdef V_VIDEO_ONLY
+static volatile int g_blur = 1;   // test build: blur is always on, no buttons needed
+#else
 static volatile int g_blur = 0;
+#endif
 
 // The SDK's HOOK() macro takes the *address* of the function from a variable that has
 // the function's name, so we resolve the real addresses ourselves (by NID) into these.
@@ -137,7 +141,7 @@ static void note(const char *m)
 // ---------------------------------------------------------------- hooks
 static void update_combo(const uint32_t *buttons)
 {
-    if (!g_seenPad) { g_seenPad = 1; note("pad hook is working"); }
+    g_seenPad = 1;
     g_blur = ((*buttons & COMBO) == COMBO);
     if (g_blur && !g_lastCombo) note("L1+L2+R1+R2 detected");
     g_lastCombo = g_blur;
@@ -166,10 +170,8 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t h, int32_t start, void *const *a
         if (start + num > g_numBufs) g_numBufs = start + num;
         if (!g_seenReg) {
             g_seenReg = 1;
-            char m[128];
-            snprintf(m, sizeof(m), "buffers %ux%u fmt=%x tile=%d", (unsigned)attr->width,
-                     (unsigned)attr->height, (unsigned)attr->pixelFormat, (int)attr->tilingMode);
-            note(m);
+            final_printf("[blur_screen] buffers %ux%u fmt=%x tile=%d\n", (unsigned)attr->width,
+                         (unsigned)attr->height, (unsigned)attr->pixelFormat, (int)attr->tilingMode);
         }
     }
     return HOOK_CONTINUE(sceVideoOutRegisterBuffers,
@@ -179,7 +181,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t h, int32_t start, void *const *a
 
 int32_t sceVideoOutSubmitFlip_hook(int32_t h, int32_t index, uint32_t mode, int64_t arg)
 {
-    if (!g_seenFlip) { g_seenFlip = 1; note("flip hook is working"); }
+    g_seenFlip = 1;
     if (g_blur && index >= 0 && index < g_numBufs && g_bufs[index]) {
         // 10-bit formats (A2R10G10B10) are skipped: byte averaging would corrupt colours.
         const uint32_t fmt = (uint32_t)g_attr.pixelFormat;
@@ -244,10 +246,14 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
                  (unsigned long)sceVideoOutRegisterBuffers, (unsigned long)sceVideoOutSubmitFlip,
                  (unsigned long)scePadReadState, (unsigned long)scePadRead);
 
+#ifndef V_PAD_ONLY      // test build "video": only the screen hooks
     if (sceVideoOutRegisterBuffers) HOOK(sceVideoOutRegisterBuffers);
     if (sceVideoOutSubmitFlip)      HOOK(sceVideoOutSubmitFlip);
+#endif
+#ifndef V_VIDEO_ONLY    // test build "pad": only the button hooks
     if (scePadReadState)            HOOK(scePadReadState);
     if (scePadRead)                 HOOK(scePadRead);
+#endif
 
     {
         char m[128];
@@ -264,10 +270,14 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
 int32_t attr_public plugin_unload(int32_t argc, const char *argv[])
 {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
+#ifndef V_PAD_ONLY
     if (sceVideoOutRegisterBuffers) UNHOOK(sceVideoOutRegisterBuffers);
     if (sceVideoOutSubmitFlip)      UNHOOK(sceVideoOutSubmitFlip);
+#endif
+#ifndef V_VIDEO_ONLY
     if (scePadReadState)            UNHOOK(scePadReadState);
     if (scePadRead)                 UNHOOK(scePadRead);
+#endif
     return 0;
 }
 
