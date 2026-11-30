@@ -113,7 +113,8 @@ jobs:
           cd ..
           # Three builds of the same source:
           #   blur_screen = full plugin, blur_pad = buttons only, blur_video = screen only (always blurred)
-          for V in "blur_screen:" "blur_pad:-DV_PAD_ONLY" "blur_video:-DV_VIDEO_ONLY"; do
+          #   blur_a = no load_prx, no hooks | blur_b = load_prx, no hooks | blur_c = no load_prx, button hooks only
+          for V in "blur_screen:" "blur_a:-DV_NOLOAD -DV_NOHOOK" "blur_b:-DV_NOHOOK" "blur_c:-DV_NOLOAD -DV_PAD_ONLY"; do
             NAME="${V%%:*}"; FLAGS="${V#*:}"
             if [ "$NAME" != "blur_screen" ]; then rm -rf "$NAME"; cp -r blur_screen "$NAME"; fi
             mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
@@ -125,7 +126,7 @@ jobs:
       - name: Collect the .prx
         run: |
           mkdir -p "$GITHUB_WORKSPACE/out"
-          for N in blur_screen blur_pad blur_video; do
+          for N in blur_screen blur_a blur_b blur_c; do
             PRX=$(find "$HOME/plugins_repo/bin" -name "$N.prx" -type f | head -n1)
             if [ -z "$PRX" ]; then echo "$N.prx was not produced"; exit 1; fi
             cp "$PRX" "$GITHUB_WORKSPACE/out/$N.prx"
