@@ -109,24 +109,34 @@ jobs:
           # The Makefile does not create its output folders, so create them first.
           mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
           make clean || true
-          mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
-          make DEBUG=0 PRINTF=1 O_FLAG=-O2
+          rm -rf build
+          cd ..
+          # Three builds of the same source:
+          #   blur_screen = full plugin, blur_pad = buttons only, blur_video = screen only (always blurred)
+          for V in "blur_screen:" "blur_pad:-DV_PAD_ONLY" "blur_video:-DV_VIDEO_ONLY"; do
+            NAME="${V%%:*}"; FLAGS="${V#*:}"
+            if [ "$NAME" != "blur_screen" ]; then rm -rf "$NAME"; cp -r blur_screen "$NAME"; fi
+            mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
+            ( cd "$NAME" && make DEBUG=0 PRINTF=1 O_FLAG="-O2 $FLAGS" )
+          done
           echo "Built files:"
-          find "$HOME/plugins_repo" -name 'blur_screen*' -type f
+          find "$HOME/plugins_repo/bin" -name 'blur_*' -type f
 
       - name: Collect the .prx
         run: |
           mkdir -p "$GITHUB_WORKSPACE/out"
-          PRX=$(find "$HOME/plugins_repo" -name 'blur_screen.prx' -type f | head -n1)
-          if [ -z "$PRX" ]; then echo "blur_screen.prx was not produced"; exit 1; fi
-          cp "$PRX" "$GITHUB_WORKSPACE/out/blur_screen.prx"
+          for N in blur_screen blur_pad blur_video; do
+            PRX=$(find "$HOME/plugins_repo/bin" -name "$N.prx" -type f | head -n1)
+            if [ -z "$PRX" ]; then echo "$N.prx was not produced"; exit 1; fi
+            cp "$PRX" "$GITHUB_WORKSPACE/out/$N.prx"
+          done
           ls -l "$GITHUB_WORKSPACE/out"
 
       - name: Upload blur_screen.prx
         uses: actions/upload-artifact@v4
         with:
           name: blur_screen_prx
-          path: out/blur_screen.prx
+          path: out/*.prx
           if-no-files-found: error
 
       - name: Publish as a GitHub Release (easy download)
@@ -135,4 +145,4 @@ jobs:
         with:
           tag_name: latest-build
           name: blur_screen.prx (latest build)
-          files: out/blur_screen.prx
+          files: out/*.prx
