@@ -119,6 +119,24 @@ jobs:
           // Show a small "loaded" notification once the hooks are installed (1 = yes, 0 = no).
           #define SHOW_LOADED_NOTIFICATION 1
 
+          // Test-build switches. The normal build has none of these; the workflow sets them with -D flags
+          // to make test versions that help find which part (if any) disagrees with a game.
+          //   V_BARE      = plugin_load does nothing at all
+          //   V_NOHOOK    = looks up the functions but installs no hooks (and no notification)
+          //   V_PAD_ONLY  = only the controller hooks      V_VIDEO_ONLY = only the screen hooks
+          //   V_NONOTIFY  = everything, but no notification
+          //   V_LATE      = everything, but the hooks are installed 15 seconds late (the working HKCoop
+          //                 plugin also waits ~20 s after the game starts before it hooks anything).
+          //                 NOTE: the blur itself will not work in this version (it would miss the
+          //                 screen buffers the game registers at startup); it is only a timing test.
+          #ifdef V_NOHOOK
+          #define V_NONOTIFY
+          #endif
+          #ifdef V_NONOTIFY
+          #undef SHOW_LOADED_NOTIFICATION
+          #define SHOW_LOADED_NOTIFICATION 0
+          #endif
+
           #define BTN_L2 0x00000100u
           #define BTN_R2 0x00000200u
           #define BTN_L1 0x00000400u
@@ -138,7 +156,7 @@ jobs:
           static VoBufAttr g_attr;
           static volatile int g_numBufs = 0;
           static volatile int g_blur = 0;
-          static volatile int g_hooked = 0;
+          static volatile int g_hReg = 0, g_hFlip = 0, g_hPadState = 0, g_hPadRead = 0;   // which hooks are installed
 
           // The SDK's HOOK() macro takes the *address* of the function from a variable that has
           // the function's name, so we resolve the real addresses ourselves into these.
@@ -294,8 +312,8 @@ jobs:
           extern int my_usleep(unsigned int us) __asm__("sceKernelUsleep");
 
           #define LOOKUP(var, nm) do { if (!(var)) find_symbol(nm, &(var)); } while (0)
-          #define DO_HOOK(name) do { if (name) { HOOK(name); LOG("hooked " #name "\n"); } \
-                                     else LOG("SKIPPED " #name " (not found)\n"); } while (0)
+          #define DO_HOOK(name, flag) do { if (name) { HOOK(name); flag = 1; LOG("hooked " #name "\n"); } \
+                                           else LOG("SKIPPED " #name " (not found)\n"); } while (0)
 
           // ---------------------------------------------------------------- worker thread
           // plugin_load only starts this thread and returns at once. The thread finds the functions
@@ -313,12 +331,20 @@ jobs:
                   my_usleep(tries < 100 ? 10 * 1000 : 100 * 1000);   // fast at first, then slower
               }
 
+          #ifdef V_LATE
+              for (int i = 0; i < 150; i++) my_usleep(100 * 1000);
+          #endif
+          #ifndef V_NOHOOK
               // Video hooks first (so no buffer registration is missed), then the pad hooks.
-              DO_HOOK(sceVideoOutRegisterBuffers);
-              DO_HOOK(sceVideoOutSubmitFlip);
-              DO_HOOK(scePadReadState);
-              DO_HOOK(scePadRead);
-              g_hooked = 1;
+          #ifndef V_PAD_ONLY
+              DO_HOOK(sceVideoOutRegisterBuffers, g_hReg);
+              DO_HOOK(sceVideoOutSubmitFlip,      g_hFlip);
+          #endif
+          #ifndef V_VIDEO_ONLY
+              DO_HOOK(scePadReadState, g_hPadState);
+              DO_HOOK(scePadRead,      g_hPadRead);
+          #endif
+          #endif
               LOG("ready after %d tries\n", tries);
 
           #if SHOW_LOADED_NOTIFICATION
@@ -332,6 +358,9 @@ jobs:
           {
               final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
               final_printf("[GoldHEN] Plugin Author(s): %s\n", g_pluginAuth);
+          #ifdef V_BARE
+              return 0;   // test build: does nothing at all
+          #endif
 
               uint64_t thr = 0;
               int rc = my_pthread_create(&thr, 0, worker, 0, "blur_worker");
@@ -342,14 +371,11 @@ jobs:
           int32_t attr_public plugin_unload(int32_t argc, const char *argv[])
           {
               final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
-              if (g_hooked) {
-                  g_blur = 0;
-                  if (sceVideoOutRegisterBuffers) UNHOOK(sceVideoOutRegisterBuffers);
-                  if (sceVideoOutSubmitFlip)      UNHOOK(sceVideoOutSubmitFlip);
-                  if (scePadReadState)            UNHOOK(scePadReadState);
-                  if (scePadRead)                 UNHOOK(scePadRead);
-                  g_hooked = 0;
-              }
+              g_blur = 0;
+              if (g_hReg)       { UNHOOK(sceVideoOutRegisterBuffers); g_hReg = 0; }
+              if (g_hFlip)      { UNHOOK(sceVideoOutSubmitFlip);      g_hFlip = 0; }
+              if (g_hPadState)  { UNHOOK(scePadReadState);            g_hPadState = 0; }
+              if (g_hPadRead)   { UNHOOK(scePadRead);                 g_hPadRead = 0; }
               return 0;
           }
 
@@ -365,24 +391,37 @@ jobs:
           }
           BLUR_MAIN_C_EOF
 
-      - name: Build blur_screen.prx
+      - name: Build blur_screen.prx and the test versions
         run: |
           cd "$HOME/plugins_repo/plugin_src/blur_screen"
-          mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
-          make clean || true
-          rm -rf build
-          make DEBUG=0 PRINTF=1 O_FLAG="-O2"
           mkdir -p "$GITHUB_WORKSPACE/out"
-          PRX=$(find "$HOME/plugins_repo/bin" -name "blur_screen.prx" -type f | head -n1)
-          if [ -z "$PRX" ]; then echo "blur_screen.prx was not produced"; exit 1; fi
-          cp "$PRX" "$GITHUB_WORKSPACE/out/blur_screen.prx"
+          # blur_screen = the real plugin. The others are test versions of the same code:
+          #   blur_bare       = plugin_load does nothing
+          #   blur_nohook     = looks up functions, installs no hooks
+          #   blur_pad        = only the controller hooks
+          #   blur_video      = only the screen hooks
+          #   blur_nonotify   = everything, but no notification
+          #   blur_late       = hooks installed 15 s late (timing test; blur won't work in this one)
+          for V in "blur_screen:" "blur_bare:-DV_BARE" "blur_nohook:-DV_NOHOOK" "blur_pad:-DV_PAD_ONLY" "blur_video:-DV_VIDEO_ONLY" "blur_nonotify:-DV_NONOTIFY" "blur_late:-DV_LATE"; do
+            NAME="${V%%:*}"; FLAGS="${V#*:}"
+            echo "=== building $NAME ($FLAGS) ==="
+            rm -rf "$HOME/plugins_repo/bin" build
+            mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
+            make clean || true
+            rm -rf build
+            make DEBUG=0 PRINTF=1 O_FLAG="-O2 -mstackrealign $FLAGS"
+            PRX=$(find "$HOME/plugins_repo/bin" -name 'blur_screen.prx' -type f | head -n1)
+            if [ -z "$PRX" ]; then PRX=$(find "$HOME/plugins_repo/bin" -name '*.prx' -type f | head -n1); fi
+            if [ -z "$PRX" ]; then echo "$NAME was not produced"; exit 1; fi
+            cp "$PRX" "$GITHUB_WORKSPACE/out/$NAME.prx"
+          done
           ls -l "$GITHUB_WORKSPACE/out"
 
-      - name: Upload blur_screen.prx
+      - name: Upload the .prx files
         uses: actions/upload-artifact@v4
         with:
           name: blur_screen_prx
-          path: out/blur_screen.prx
+          path: out/*.prx
           if-no-files-found: error
 
       - name: Publish as a GitHub Release (easy download)
@@ -391,4 +430,4 @@ jobs:
         with:
           tag_name: latest-build
           name: blur_screen.prx (latest build)
-          files: out/blur_screen.prx
+          files: out/*.prx
