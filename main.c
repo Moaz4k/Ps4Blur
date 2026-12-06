@@ -37,6 +37,7 @@ attr_public uint32_t g_pluginVersion = 0x00000100; // 1.00
 // so you can barely see anything. Bigger numbers = even less detail.
 // DARKEN: 256 = no darkening, lower = darker.
 // ------------------------------------------------------------------
+#ifndef V_MIN   // V_MIN = test build that keeps only the empty plugin skeleton (see bottom of file)
 #define BLOCK_TX 16
 #define BLOCK_TY 8
 #define DARKEN   200
@@ -396,6 +397,15 @@ static void *worker(void *arg)
     return 0;
 }
 
+#endif /* !V_MIN */
+
+#ifdef V_MIN
+// Minimal skeleton: same as the official template but with no notification.
+int32_t attr_public plugin_load(int32_t argc, const char *argv[]) { return 0; }
+int32_t attr_public plugin_unload(int32_t argc, const char *argv[]) { return 0; }
+s32 attr_module_hidden module_start(s64 argc, const void *args) { return 0; }
+s32 attr_module_hidden module_stop(s64 argc, const void *args) { return 0; }
+#else
 // ---------------------------------------------------------------- plugin entry
 int32_t attr_public plugin_load(int32_t argc, const char *argv[])
 {
@@ -446,3 +456,4 @@ s32 attr_module_hidden module_stop(s64 argc, const void *args)
     BLOG("module_stop called");
     return 0;
 }
+#endif /* V_MIN */
