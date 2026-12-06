@@ -116,12 +116,18 @@ jobs:
           #   blur_screen = the real plugin | blur_nohook = same, but installs no hooks (for testing)
           #   blur_hello = plugin_load does nothing at all
           #   blur_bare = does nothing at all, no log, no thread
-          for V in "blur_screen:" "blur_nohook:-DV_NOHOOK" "blur_hello:-DV_HELLO" "blur_bare:-DV_BARE"; do
+          #   blur_bare0 = same as blur_bare but built WITHOUT -O2
+          #   blur_min0  = only the empty plugin skeleton, built WITHOUT -O2
+          for V in "blur_screen:" "blur_nohook:-DV_NOHOOK" "blur_hello:-DV_HELLO" "blur_bare:-DV_BARE" "blur_bare0:-DV_BARE -DNOOPT" "blur_min0:-DV_BARE -DV_MIN -DNOOPT"; do
             NAME="${V%%:*}"; FLAGS="${V#*:}"
             if [ "$NAME" != "blur_screen" ]; then rm -rf "$NAME"; cp -r blur_screen "$NAME"; fi
             mkdir -p "$HOME/plugins_repo/bin/plugins/elf_final" "$HOME/plugins_repo/bin/plugins/prx_final"
-            ( cd "$NAME" && make DEBUG=0 PRINTF=1 O_FLAG="-O2 $FLAGS" )
+            OPT="-O2"; case "$FLAGS" in *NOOPT*) OPT="" ;; esac
+            ( cd "$NAME" && make DEBUG=0 PRINTF=1 O_FLAG="$OPT $FLAGS" )
           done
+          # Control build 2: the official template built WITH -O2 (the only change from the working one).
+          rm -rf tmplO2; cp -r plugin_template tmplO2; rm -rf tmplO2/build
+          ( cd tmplO2 && make DEBUG=0 PRINTF=1 O_FLAG=-O2 )
           # Control build: the official, completely unmodified template plugin (none of my code).
           ( cd plugin_template && make DEBUG=0 PRINTF=1 )
           echo "Built files:"
@@ -130,7 +136,7 @@ jobs:
       - name: Collect the .prx
         run: |
           mkdir -p "$GITHUB_WORKSPACE/out"
-          for N in blur_screen blur_nohook blur_hello blur_bare; do
+          for N in blur_screen blur_nohook blur_hello blur_bare blur_bare0 blur_min0 tmplO2; do
             PRX=$(find "$HOME/plugins_repo/bin" -name "$N.prx" -type f | head -n1)
             if [ -z "$PRX" ]; then echo "$N.prx was not produced"; exit 1; fi
             cp "$PRX" "$GITHUB_WORKSPACE/out/$N.prx"
