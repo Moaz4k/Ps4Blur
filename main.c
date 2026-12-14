@@ -65,7 +65,7 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[]);
 #define NSTAGES 6
 static const char *STAGE_NAME[NSTAGES] = {
     "file I/O + state file", "crash handler + pointer checker", "find system functions",
-    "pad (button) hooks", "video hooks (watch only)", "blur on L1+L2+R1+R2"
+    "pad polling (no hooks)", "video hooks (watch only)", "blur on L1+L2+R1+R2"
 };
 
 typedef struct {
@@ -85,8 +85,6 @@ static uint64_t scePadReadState = 0;
 static uint64_t scePadRead = 0;
 HOOK_INIT(sceVideoOutRegisterBuffers);
 HOOK_INIT(sceVideoOutSubmitFlip);
-HOOK_INIT(scePadReadState);
-HOOK_INIT(scePadRead);
 
 // Normal kernel imports (asm labels avoid clashing with SDK header prototypes).
 extern int      my_open(const char *path, int flags, int mode) __asm__("sceKernelOpen");
@@ -115,9 +113,9 @@ static volatile int g_lock = 0;
 // feature switches (graceful degradation): each can go off on its own
 static volatile int g_padOn = 0, g_vidOn = 0, g_blurAllowed = 0, g_blurOk = 1;
 static volatile int g_combo = 0, g_comboEver = 0;
-static int g_hookedPadState = 0, g_hookedPadRead = 0, g_hookedReg = 0, g_hookedFlip = 0;
+static int g_hookedReg = 0, g_hookedFlip = 0;
 
-static volatile int c_padState = 0, c_padRead = 0, c_padBad = 0, c_flip = 0, c_reg = 0, c_regBad = 0;
+static volatile int c_padState = 0, c_padBad = 0, c_flip = 0, c_reg = 0, c_regBad = 0;
 static volatile int c_blurred = 0, c_slow = 0, c_slowRun = 0, c_bufBad = 0;
 static volatile uint64_t c_maxBlurUs = 0;
 static int g_lastH = 0;
@@ -234,7 +232,7 @@ static int tok_int(const char *b, const char *key, int def)
 static void save_state(void)
 {
     char s[96];
-    int n = snprintf(s, sizeof(s), "BLUR6 res=%s att=%d unc=%d launch=%d\n", g_res, g_att, g_unc, g_launch);
+    int n = snprintf(s, sizeof(s), "BLUR6 pv=2 res=%s att=%d unc=%d launch=%d\n", g_res, g_att, g_unc, g_launch);
     file_replace(g_pState, s, (size_t)n);
 }
 static void load_state(void)
@@ -247,6 +245,7 @@ static void load_state(void)
         for (int i = 0; i < NSTAGES; i++) if (p[4 + i] != 'P' && p[4 + i] != 'F' && p[4 + i] != '-') ok = 0;
         if (ok) for (int i = 0; i < NSTAGES; i++) g_res[i] = p[4 + i];
     }
+    if (!strstr(b, "pv=2")) for (int i = 3; i < NSTAGES; i++) g_res[i] = '-';   // pad stage was redesigned: re-test 3..5
     g_att = tok_int(b, "att=", -1);
     g_unc = tok_int(b, "unc=", 0);
     g_launch = tok_int(b, "launch=", 0);
@@ -458,28 +457,33 @@ static void update_combo(const uint32_t *buttons)
     if (c != g_combo) { BLOG("combo %s", c ? "PRESSED" : "released"); if (c) g_comboEver = 1; }
     g_combo = c;
 }
-static void pad_sample(const void *data)
+// Pad: NO hooks (the two pad functions are only 16 bytes apart, hooking them crashed the game).
+// Instead our own thread asks the pad library for the button state ~50x per second.
+typedef int (*padstate_fn)(int32_t handle, void *data);
+static uint64_t g_padbuf[256];          // 2 KB, far bigger than ScePadData
+static int g_padHandle = -1;
+static void poll_pad(void)
 {
-    static Region reg;
-    if (!ptr_ok_cached(&reg, data, 4, P_R)) {
-        if (++c_padBad == 1) BLOG("pad data pointer %lx rejected by pointer check", (unsigned long)(uintptr_t)data);
-        if (c_padBad >= 20 && g_padOn) { g_padOn = 0; g_combo = 0; RLOG("DEGRADE: pad feature disabled (20 invalid pad pointers)"); }
-        return;
+    static int noAnswer = 0;
+    if (!scePadReadState || !g_padOn) return;
+    padstate_fn fn = (padstate_fn)(uintptr_t)scePadReadState;
+    uint32_t btn = 0; int got = 0;
+    int first = (g_padHandle >= 0) ? g_padHandle : 0, last = (g_padHandle >= 0) ? g_padHandle : 7;
+    for (int h = first; h <= last; h++) {
+        memset(g_padbuf, 0, sizeof(g_padbuf));
+        const int rc = fn(h, g_padbuf);
+        if (rc == 0) {
+            if (g_padHandle < 0) { g_padHandle = h; BLOG("pad: handle %d answers, using it", h); }
+            got = 1; btn |= *(const uint32_t *)g_padbuf;
+        }
     }
-    update_combo((const uint32_t *)data);
-}
-
-int32_t scePadReadState_hook(int32_t handle, void *data)
-{
-    int32_t r = HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
-    if (r == 0 && g_padOn) { g_where = 1; c_padState++; pad_sample(data); g_where = 0; }
-    return r;
-}
-int32_t scePadRead_hook(int32_t handle, void *data, int32_t count)
-{
-    int32_t r = HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, count);
-    if (r > 0 && g_padOn) { g_where = 1; c_padRead++; pad_sample(data); g_where = 0; }
-    return r;
+    if (got) { c_padState++; update_combo(&btn); noAnswer = 0; }
+    else {
+        g_padHandle = -1;
+        if (++noAnswer == 1 || noAnswer % 500 == 0) BLOG("pad: no handle answered (%d polls)", noAnswer);
+        c_padBad++;
+        if (g_combo) g_combo = 0;
+    }
 }
 
 static void on_register(int32_t start, void *const *addrs, int32_t num, const VoBufAttr *attr)
@@ -757,10 +761,8 @@ static int hook_one(uint64_t addr, const char *name)
 static int stage3(void)
 {
     g_runStage = 3;
-    if (hook_one(scePadReadState, "scePadReadState")) { BLOG("hooking scePadReadState ..."); HOOK(scePadReadState); g_hookedPadState = 1; BLOG("hooked"); }
-    if (hook_one(scePadRead, "scePadRead"))           { BLOG("hooking scePadRead ...");      HOOK(scePadRead);      g_hookedPadRead = 1;  BLOG("hooked"); }
-    if (!g_hookedPadState && !g_hookedPadRead) { stage_fail(3, "no pad function passed validation"); return 0; }
-    g_padOn = 1;
+    if (!hook_one(scePadReadState, "scePadReadState")) { stage_fail(3, "scePadReadState failed validation"); return 0; }
+    g_padOn = 1;      // the worker thread now polls the pad (no hooks)
     return 1;
 }
 
@@ -781,7 +783,7 @@ static int stage4(void)
 static void evidence(int k, char *out, size_t cap)
 {
     if (k == 2) snprintf(out, cap, "reg/flip/pad functions found and valid");
-    else if (k == 3) snprintf(out, cap, "pad hook calls: state=%d read=%d bad=%d, combo seen=%s", c_padState, c_padRead, c_padBad, g_comboEver ? "YES" : "no (not pressed yet)");
+    else if (k == 3) snprintf(out, cap, "pad polling: answered=%d no-answer=%d handle=%d, combo seen=%s", c_padState, c_padBad, g_padHandle, g_comboEver ? "YES" : "no (not pressed yet)");
     else if (k == 4) snprintf(out, cap, "flips=%d registerCalls=%d bad=%d buffers=%d attr=%s %ux%u fmt=0x%x tiling=%d", c_flip, c_reg,
                               c_regBad, g_numBufs, g_attrOk ? "ok" : "none yet", (unsigned)g_attr.width, (unsigned)g_attr.height,
                               (unsigned)g_attr.pixelFormat, (int)g_attr.tilingMode);
@@ -834,9 +836,10 @@ static void *worker(void *arg)
     note(m);
 
     int wasCombo = 0, notes = 0, exercised = 0;
-    const unsigned step = TICK_US / 8 ? TICK_US / 8 : 1;
-    for (int i = 1; i <= HEARTBEATS * 8; i++) {
+    const unsigned step = TICK_US / 100 ? TICK_US / 100 : 1;
+    for (int i = 1; i <= HEARTBEATS * 100; i++) {
         my_usleep(step);
+        if (T >= 3) { g_where = 1; poll_pad(); g_where = 5; }
         if (g_combo && !wasCombo && notes < 6) { notes++; note("L1+L2+R1+R2 detected"); }
         wasCombo = g_combo;
         if (T == 5 && !exercised && c_blurred >= 60) {
@@ -853,9 +856,9 @@ static void *worker(void *arg)
             snprintf(m, sizeof(m), "stage %d PASS (%s)", T, STAGE_NAME[T]);
             note(m);
         }
-        if (i % 8 == 0)
-            BLOG("heartbeat %d: padState=%d padRead=%d padBad=%d flips=%d reg=%d regBad=%d blurred=%d slow=%d combo=%d blurOk=%d",
-                 i / 8, c_padState, c_padRead, c_padBad, c_flip, c_reg, c_regBad, c_blurred, c_slow, (int)g_combo, (int)g_blurOk);
+        if (i % 100 == 0)
+            BLOG("heartbeat %d: padPolls=%d padNoAnswer=%d flips=%d reg=%d regBad=%d blurred=%d slow=%d combo=%d blurOk=%d",
+                 i / 100, c_padState, c_padBad, c_flip, c_reg, c_regBad, c_blurred, c_slow, (int)g_combo, (int)g_blurOk);
     }
     BLOG("worker: exit (hooks stay active)");
     return 0;
@@ -933,8 +936,6 @@ int32_t attr_public plugin_unload(int32_t argc, const char *argv[])
     g_padOn = 0; g_vidOn = 0; g_blurAllowed = 0;
     if (g_hookedReg)      UNHOOK(sceVideoOutRegisterBuffers);
     if (g_hookedFlip)     UNHOOK(sceVideoOutSubmitFlip);
-    if (g_hookedPadState) UNHOOK(scePadReadState);
-    if (g_hookedPadRead)  UNHOOK(scePadRead);
     return 0;
 }
 
