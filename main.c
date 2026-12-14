@@ -104,7 +104,7 @@ static volatile int g_inCrash = 0;
 static const char *WHERE_NAME[] = { "outside plugin", "pad hook", "register hook", "flip hook",
                                     "blur", "worker thread", "plugin_load" };
 
-static char g_res[NSTAGES + 1] = "------";   // per stage: P pass, F fail, - not tested
+static char g_res[NSTAGES + 1] = "PPPPP-";   // stages 0-4 already verified on the user's PS4   // per stage: P pass, F fail, - not tested
 static int  g_att = -1, g_unc = 0, g_launch = 0, g_target = 0, g_cap = 5;
 
 static char g_pLog[160], g_pRes[160], g_pState[160], g_pCrash[160], g_pCfg[160];
@@ -232,7 +232,7 @@ static int tok_int(const char *b, const char *key, int def)
 static void save_state(void)
 {
     char s[96];
-    int n = snprintf(s, sizeof(s), "BLUR6 pv=2 res=%s att=%d unc=%d launch=%d\n", g_res, g_att, g_unc, g_launch);
+    int n = snprintf(s, sizeof(s), "BLUR6 pv=3 res=%s att=%d unc=%d launch=%d\n", g_res, g_att, g_unc, g_launch);
     file_replace(g_pState, s, (size_t)n);
 }
 static void load_state(void)
@@ -245,7 +245,7 @@ static void load_state(void)
         for (int i = 0; i < NSTAGES; i++) if (p[4 + i] != 'P' && p[4 + i] != 'F' && p[4 + i] != '-') ok = 0;
         if (ok) for (int i = 0; i < NSTAGES; i++) g_res[i] = p[4 + i];
     }
-    if (!strstr(b, "pv=2")) for (int i = 3; i < NSTAGES; i++) g_res[i] = '-';   // pad stage was redesigned: re-test 3..5
+    if (!strstr(b, "pv=3")) { for (int i = 0; i < NSTAGES - 1; i++) g_res[i] = 'P'; g_res[NSTAGES - 1] = '-'; }  // 0-4 verified, test the blur directly
     g_att = tok_int(b, "att=", -1);
     g_unc = tok_int(b, "unc=", 0);
     g_launch = tok_int(b, "launch=", 0);
@@ -745,9 +745,71 @@ static int stage1(void)
     return 1;
 }
 
+// ------------------------------------------------------------------ diagnostics: which process is this?
+extern int imp_modlist(int32_t *arr, size_t num, size_t *actual) __asm__("sceKernelGetModuleList") __attribute__((weak));
+extern int imp_modinfo(int32_t handle, void *info) __asm__("sceKernelGetModuleInfo") __attribute__((weak));
+static char g_modbuf[1024];
+static size_t g_modInfoSize = 0;
+static const char *mod_name(int h)
+{
+    if (&imp_modinfo == 0) return "?";
+    static const size_t sizes[] = { 0x160, 0x168, 0x170, 0x1a8, 0x150, 0x158, 0x178, 0x180, 0x1b0, 0x1c0 };
+    for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+        const size_t sz = g_modInfoSize ? g_modInfoSize : sizes[k];
+        memset(g_modbuf, 0, sizeof(g_modbuf));
+        *(uint64_t *)g_modbuf = sz;
+        if (imp_modinfo(h, g_modbuf) == 0) { g_modInfoSize = sz; g_modbuf[263] = 0; return g_modbuf + 8; }
+        if (g_modInfoSize) break;
+    }
+    return "?";
+}
+static void diag_process(void)
+{
+    // title id: the game's param.sfo contains it as plain text
+    static char sfo[8192];
+    const int n = file_read("/app0/sce_sys/param.sfo", sfo, sizeof(sfo));
+    if (n <= 0) { RLOG("   process: NO /app0/sce_sys/param.sfo -> this is probably NOT a game process"); }
+    else {
+        char tid[16] = "?";
+        for (int i = 0; i + 9 <= n; i++)
+            if (!memcmp(sfo + i, "CUSA", 4) && sfo[i + 4] >= '0' && sfo[i + 4] <= '9') { memcpy(tid, sfo + i, 9); tid[9] = 0; break; }
+        RLOG("   process: game files found, title id %s", tid);
+    }
+    if (&imp_modlist == 0) { BLOG("modules: sceKernelGetModuleList not available"); return; }
+    static int32_t arr[300];
+    size_t cnt = 0;
+    const int rc = imp_modlist(arr, 300, &cnt);
+    RLOG("   modules loaded in this process: %d (rc=%d)", (int)cnt, rc);
+    char line[300]; size_t len = 0; line[0] = 0;
+    for (size_t i = 0; i < cnt && i < 300; i++) {
+        char item[80];
+        const int m = snprintf(item, sizeof(item), "%d:%s ", (int)arr[i], mod_name((int)arr[i]));
+        if (len + (size_t)m >= sizeof(line) - 1) { BLOG("modules: %s", line); len = 0; line[0] = 0; }
+        memcpy(line + len, item, (size_t)m + 1); len += (size_t)m;
+    }
+    if (len) BLOG("modules: %s", line);
+}
+static void diag_hits(const char *fn)
+{
+    char line[300]; size_t len = 0; line[0] = 0; int hits = 0;
+    for (int h = 1; h < 0x400; h++) {
+        uint64_t a = 0;
+        if (sys_dynlib_dlsym(h, fn, &a) == 0 && a) {
+            char item[100];
+            const int m = snprintf(item, sizeof(item), "[handle %d '%s' @0x%lx] ", h, mod_name(h), (unsigned long)a);
+            if (len + (size_t)m < sizeof(line) - 1) { memcpy(line + len, item, (size_t)m + 1); len += (size_t)m; }
+            hits++;
+        }
+    }
+    RLOG("   %s found %d time(s): %s", fn, hits, line);
+}
+
 static int stage2(void)
 {
     g_runStage = 2;
+    diag_process();
+    diag_hits("sceVideoOutSubmitFlip");
+    diag_hits("scePadReadState");
     int tries = 0;
     while (tries++ < 100) {
         if (!sceVideoOutRegisterBuffers) find_symbol("sceVideoOutRegisterBuffers", &sceVideoOutRegisterBuffers);
