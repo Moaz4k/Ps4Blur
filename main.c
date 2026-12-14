@@ -540,6 +540,9 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t h, int32_t index, uint32_t mode, int6
 typedef struct { uint64_t handler; int32_t flags; int32_t pad; uint32_t mask[4]; } PsSigAction;
 typedef int (*sigaction_fn)(int sig, const PsSigAction *act, PsSigAction *old);
 typedef void (*term_fn)(int code);
+// Direct linker imports (like sceKernelOpen). Weak: if the toolchain has no such import the address is simply 0.
+extern int imp_vq(const void *addr, int flags, void *info, size_t infoSize) __asm__("sceKernelVirtualQuery") __attribute__((weak));
+extern int imp_sigaction(int sig, const PsSigAction *act, PsSigAction *old) __asm__("sigaction") __attribute__((weak));
 static term_fn g_term = 0;
 static const char *g_termName = "(none)";
 
@@ -652,8 +655,10 @@ static int stage1(void)
     uint64_t a = 0; const char *w = 0;
 
     // --- pointer checker: VirtualQuery, with a self-test on addresses we know ---
-    if (find_any(vqN, 1, &a, &w)) {
-        g_vq = (vq_fn)(uintptr_t)a;
+    int haveVq = 0;
+    if (&imp_vq != 0) { g_vq = (vq_fn)&imp_vq; w = "direct import"; haveVq = 1; }
+    else if (find_any(vqN, 1, &a, &w)) { g_vq = (vq_fn)(uintptr_t)a; haveVq = 1; }
+    if (haveVq) {
         static const size_t sizes[] = { 0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x80 };
         int local = 0;
         const void *known[3] = { (const void *)&plugin_load, (const void *)&local, (const void *)g_res };
@@ -686,10 +691,12 @@ static int stage1(void)
     RLOG("   terminate function: %s", g_termName);
 
     // --- signal handlers ---
-    if (!find_any(saN, 3, &a, &w)) { RLOG("   WARNING: crash handler NOT installed - sigaction not found in any module (testing continues without it)"); return 1; }
+    sigaction_fn sa = 0;
+    if (&imp_sigaction != 0) { sa = (sigaction_fn)&imp_sigaction; w = "direct import"; a = (uint64_t)(uintptr_t)sa; }
+    else if (find_any(saN, 2, &a, &w)) sa = (sigaction_fn)(uintptr_t)a;
+    if (!sa) { RLOG("   WARNING: crash handler NOT installed - sigaction not found in any module (testing continues without it)"); return 1; }
     RLOG("   sigaction found as '%s' @0x%lx (module %d)", w, (unsigned long)a, g_lastH);
     if (!ptr_mapped((const void *)(uintptr_t)a, 16, P_R | P_X)) { RLOG("   WARNING: crash handler NOT installed - sigaction address failed validation"); return 1; }
-    sigaction_fn sa = (sigaction_fn)(uintptr_t)a;
     static const int sigs[4] = { 11, 10, 4, 8 };       // SEGV BUS ILL FPE
     int okSegv = 0, okBus = 0;
     for (int i = 0; i < 4; i++) {
