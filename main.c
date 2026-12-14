@@ -459,31 +459,59 @@ static void update_combo(const uint32_t *buttons)
 }
 // Pad: NO hooks (the two pad functions are only 16 bytes apart, hooking them crashed the game).
 // Instead our own thread asks the pad library for the button state ~50x per second.
+static int find_symbol(const char *plain, uint64_t *out);
 typedef int (*padstate_fn)(int32_t handle, void *data);
+typedef int (*padgethandle_fn)(int32_t userId, int32_t type, int32_t index);
+typedef int (*getuser_fn)(int32_t *userId);
 static uint64_t g_padbuf[256];          // 2 KB, far bigger than ScePadData
 static int g_padHandle = -1;
+static uint64_t g_padGetHandle = 0, g_getInitUser = 0, g_getFgUser = 0;
+static int g_discoverTries = 0;
+
+static int pad_try(int h)
+{
+    memset(g_padbuf, 0, sizeof(g_padbuf));
+    return ((padstate_fn)(uintptr_t)scePadReadState)(h, g_padbuf);
+}
+// Find which handle the game's controller has. Logs what each attempt returned.
+static void pad_discover(void)
+{
+    const int n = ++g_discoverTries;
+    const int verbose = (n <= 3);
+    if (n == 1) {
+        find_symbol("scePadGetHandle", &g_padGetHandle);
+        find_symbol("sceUserServiceGetInitialUser", &g_getInitUser);
+        find_symbol("sceUserServiceGetForegroundUser", &g_getFgUser);
+        BLOG("pad: scePadGetHandle=0x%lx GetInitialUser=0x%lx GetForegroundUser=0x%lx", (unsigned long)g_padGetHandle,
+             (unsigned long)g_getInitUser, (unsigned long)g_getFgUser);
+    }
+    int32_t users[2] = { -1, -1 }; int nu = 0;
+    if (g_getFgUser) { int32_t u = -1; const int rc = ((getuser_fn)(uintptr_t)g_getFgUser)(&u); if (verbose) BLOG("pad: GetForegroundUser rc=0x%x user=%d", (unsigned)rc, (int)u); if (rc == 0 && u != -1) users[nu++] = u; }
+    if (g_getInitUser) { int32_t u = -1; const int rc = ((getuser_fn)(uintptr_t)g_getInitUser)(&u); if (verbose) BLOG("pad: GetInitialUser rc=0x%x user=%d", (unsigned)rc, (int)u); if (rc == 0 && u != -1 && (nu == 0 || users[0] != u)) users[nu++] = u; }
+    if (g_padGetHandle) {
+        for (int i = 0; i < nu; i++) {
+            const int h = ((padgethandle_fn)(uintptr_t)g_padGetHandle)(users[i], 0, 0);
+            const int rc = (h >= 0 && h < 4096) ? pad_try(h) : -999;
+            if (verbose) BLOG("pad: scePadGetHandle(user %d) = %d, ReadState rc=0x%x", (int)users[i], h, (unsigned)rc);
+            if (rc == 0) { g_padHandle = h; BLOG("pad: using handle %d (from GetHandle)", h); return; }
+        }
+    }
+    for (int h = 0; h < 64; h++) {
+        const int rc = pad_try(h);
+        if (verbose && h < 4) BLOG("pad: scan handle %d -> rc=0x%x", h, (unsigned)rc);
+        if (rc == 0) { g_padHandle = h; BLOG("pad: using handle %d (from scan)", h); return; }
+    }
+}
 static void poll_pad(void)
 {
     static int noAnswer = 0;
     if (!scePadReadState || !g_padOn) return;
-    padstate_fn fn = (padstate_fn)(uintptr_t)scePadReadState;
-    uint32_t btn = 0; int got = 0;
-    int first = (g_padHandle >= 0) ? g_padHandle : 0, last = (g_padHandle >= 0) ? g_padHandle : 7;
-    for (int h = first; h <= last; h++) {
-        memset(g_padbuf, 0, sizeof(g_padbuf));
-        const int rc = fn(h, g_padbuf);
-        if (rc == 0) {
-            if (g_padHandle < 0) { g_padHandle = h; BLOG("pad: handle %d answers, using it", h); }
-            got = 1; btn |= *(const uint32_t *)g_padbuf;
-        }
+    if (g_padHandle < 0) {
+        if (noAnswer % 25 == 0) pad_discover();      // ~every 0.5 s until a handle answers
+        if (g_padHandle < 0) { noAnswer++; c_padBad++; g_combo = 0; return; }
     }
-    if (got) { c_padState++; update_combo(&btn); noAnswer = 0; }
-    else {
-        g_padHandle = -1;
-        if (++noAnswer == 1 || noAnswer % 500 == 0) BLOG("pad: no handle answered (%d polls)", noAnswer);
-        c_padBad++;
-        if (g_combo) g_combo = 0;
-    }
+    if (pad_try(g_padHandle) == 0) { c_padState++; noAnswer = 0; update_combo((const uint32_t *)g_padbuf); }
+    else { BLOG("pad: handle %d stopped answering, rediscovering", g_padHandle); g_padHandle = -1; g_combo = 0; }
 }
 
 static void on_register(int32_t start, void *const *addrs, int32_t num, const VoBufAttr *attr)
@@ -804,6 +832,13 @@ static void next_hint(void)
 }
 
 // ------------------------------------------------------------------ worker thread
+static void status_line(const char *tag)
+{
+    RLOG("STATUS %s: padAnswered=%d padNoAnswer=%d handle=%d comboSeen=%s | flips=%d registerCalls=%d buffers=%d attr=%s %ux%u | blurred=%d",
+         tag, c_padState, c_padBad, g_padHandle, g_comboEver ? "yes" : "no", c_flip, c_reg, g_numBufs, g_attrOk ? "ok" : "none",
+         (unsigned)g_attr.width, (unsigned)g_attr.height, c_blurred);
+}
+
 static void *worker(void *arg)
 {
     (void)arg;
@@ -835,7 +870,8 @@ static void *worker(void *arg)
     snprintf(m, sizeof(m), "v5 launch %d: stage %d (%s) running, testing %d s", g_launch, T, STAGE_NAME[T], CONFIRM_SECS);
     note(m);
 
-    int wasCombo = 0, notes = 0, exercised = 0;
+    int wasCombo = 0, notes = 0, exercised = 0, statusN = 0;
+    static const int statusAt[4] = { 30, 60, 120, 170 };
     const unsigned step = TICK_US / 100 ? TICK_US / 100 : 1;
     for (int i = 1; i <= HEARTBEATS * 100; i++) {
         my_usleep(step);
@@ -856,7 +892,10 @@ static void *worker(void *arg)
             snprintf(m, sizeof(m), "stage %d PASS (%s)", T, STAGE_NAME[T]);
             note(m);
         }
-        if (i % 100 == 0)
+        if (T >= 3 && statusN < 4 && (my_proc_time() - g_t0) >= (uint64_t)statusAt[statusN] * 1000000ULL) {
+            char tag[16]; snprintf(tag, sizeof(tag), "@%ds", statusAt[statusN]); statusN++; status_line(tag);
+        }
+        if (i % 500 == 0)
             BLOG("heartbeat %d: padPolls=%d padNoAnswer=%d flips=%d reg=%d regBad=%d blurred=%d slow=%d combo=%d blurOk=%d",
                  i / 100, c_padState, c_padBad, c_flip, c_reg, c_regBad, c_blurred, c_slow, (int)g_combo, (int)g_blurOk);
     }
