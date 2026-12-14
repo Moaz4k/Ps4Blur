@@ -1,6 +1,15 @@
-// blur_screen.prx - GoldHEN plugin
+// blur_screen.prx - GoldHEN plugin (v5, staged + self-protecting)
 // Hold L1 + L2 + R1 + R2 together => whole screen turns into a very strong blur.
 // Release any of the four buttons => picture is back on the next frame.
+//
+// v5 is ONE file that tests itself gradually. Every time a game is launched it enables
+// one more "stage" than the last launch, and writes what worked / what failed to
+//     /data/GoldHEN/blur_screen_results.log   (short, human readable)
+//     /data/GoldHEN/blur_screen.log           (detailed)
+// Stages:  0 file I/O + state   1 crash handler + pointer checker   2 find functions
+//          3 pad hooks          4 video hooks (watch only)          5 blur on the combo
+// A stage that crashes or never gets confirmed is marked FAIL and the plugin falls back
+// to the last stage that worked, so the game keeps running.
 
 #include <stdio.h>
 #include <stdint.h>
@@ -18,35 +27,46 @@
 attr_public const char *g_pluginName = "blur_screen";
 attr_public const char *g_pluginDesc = "Hold L1+L2+R1+R2 to blur the whole screen";
 attr_public const char *g_pluginAuth = "user";
-attr_public uint32_t g_pluginVersion = 0x00000100; // 1.00
+attr_public uint32_t g_pluginVersion = 0x00000500; // 5.00
 
-// Test-build switches (set by the workflow with -D flags):
-//   V_NOLOAD = don't call load_prx, V_NOHOOK = find functions but install no hooks.
-#ifdef V_NOHOOK
-#define V_PAD_ONLY
-#define V_VIDEO_ONLY
-#endif
-// V_BARE = nothing at all: no logging, no thread, no extra imports.
-#ifdef V_BARE
-#define V_HELLO
-#endif
+int32_t attr_public plugin_load(int32_t argc, const char *argv[]);
 
-// ------------------------------------------------------------------
-// Strength. Blur block = BLOCK_TX x BLOCK_TY micro tiles (8x8 px each).
-// 16 x 8 tiles = 128 x 64 pixel blocks => about 15 x 17 colour cells on 1080p,
-// so you can barely see anything. Bigger numbers = even less detail.
-// DARKEN: 256 = no darkening, lower = darker.
-// ------------------------------------------------------------------
-#ifndef V_MIN   // V_MIN = test build that keeps only the empty plugin skeleton (see bottom of file)
+// ------------------------------------------------------------------ settings
+// Blur block = BLOCK_TX x BLOCK_TY micro tiles (8x8 px each) = 128 x 64 px blocks, so
+// almost no detail is left. DARKEN: 256 = no darkening, lower = darker.
 #define BLOCK_TX 16
 #define BLOCK_TY 8
 #define DARKEN   200
+
+#ifndef DIR_MAIN
+#define DIR_MAIN "/data/GoldHEN/"
+#endif
+#ifndef DIR_ALT
+#define DIR_ALT "/data/"
+#endif
+#ifndef CONFIRM_SECS
+#define CONFIRM_SECS 10          // survive this long => stage counts as PASS
+#endif
+#ifndef HEARTBEATS
+#define HEARTBEATS 90            // one heartbeat every 2 s (~3 minutes)
+#endif
+#ifndef TICK_US
+#define TICK_US 2000000
+#endif
+#define SLOW_US   120000         // a blurred frame slower than this counts as "too slow"
+#define SLOW_MAX  5              // this many slow frames in a row => blur feature disables itself
 
 #define BTN_L2 0x00000100u
 #define BTN_R2 0x00000200u
 #define BTN_L1 0x00000400u
 #define BTN_R1 0x00000800u
 #define COMBO  (BTN_L1 | BTN_L2 | BTN_R1 | BTN_R2)
+
+#define NSTAGES 6
+static const char *STAGE_NAME[NSTAGES] = {
+    "file I/O + state file", "crash handler + pointer checker", "find system functions",
+    "pad (button) hooks", "video hooks (watch only)", "blur on L1+L2+R1+R2"
+};
 
 typedef struct {
     int32_t pixelFormat;
@@ -57,93 +77,266 @@ typedef struct {
 } VoBufAttr;
 
 #define MAX_BUFS 16
-static void *g_bufs[MAX_BUFS];
-static VoBufAttr g_attr;
-static int g_numBufs = 0;
-#ifdef V_VIDEO_ONLY
-static volatile int g_blur = 1;   // test build: blur is always on, no buttons needed
-#else
-static volatile int g_blur = 0;
-#endif
 
-// The SDK's HOOK() macro takes the *address* of the function from a variable that has
-// the function's name, so we resolve the real addresses ourselves (by NID) into these.
+// The SDK's HOOK() macro takes the address from a variable with the function's name.
 static uint64_t sceVideoOutRegisterBuffers = 0;
 static uint64_t sceVideoOutSubmitFlip = 0;
 static uint64_t scePadReadState = 0;
 static uint64_t scePadRead = 0;
-
 HOOK_INIT(sceVideoOutRegisterBuffers);
 HOOK_INIT(sceVideoOutSubmitFlip);
 HOOK_INIT(scePadReadState);
 HOOK_INIT(scePadRead);
 
-// ---------------------------------------------------------------- log file
-// Everything important is written to /data/GoldHEN/blur_screen.log (or /data/blur_screen.log
-// if that folder is not writable). Each line is appended, opened and closed again, so the
-// lines written before a crash are still there.
-#ifndef LOG_PATH_1
-#define LOG_PATH_1 "/data/GoldHEN/blur_screen.log"
-#endif
-#ifndef LOG_PATH_2
-#define LOG_PATH_2 "/data/blur_screen.log"
-#endif
-#ifndef HEARTBEATS
-#define HEARTBEATS 90        // one heartbeat line every 2 s (~3 minutes)
-#endif
-
-#if defined(V_HELLO)
-#define VARIANT "hello"
-#elif defined(V_NOHOOK)
-#define VARIANT "nohook"
-#elif defined(V_PAD_ONLY)
-#define VARIANT "pad-only"
-#elif defined(V_VIDEO_ONLY)
-#define VARIANT "video-only"
-#else
-#define VARIANT "full"
-#endif
-
 // Normal kernel imports (asm labels avoid clashing with SDK header prototypes).
 extern int      my_open(const char *path, int flags, int mode) __asm__("sceKernelOpen");
 extern long     my_write(int fd, const void *buf, size_t n) __asm__("sceKernelWrite");
+extern long     my_read(int fd, void *buf, size_t n) __asm__("sceKernelRead");
 extern int      my_close(int fd) __asm__("sceKernelClose");
 extern uint64_t my_proc_time(void) __asm__("sceKernelGetProcessTime");
+extern int      my_usleep(unsigned int us) __asm__("sceKernelUsleep");
+extern int      my_pthread_create(void *thread, const void *attr, void *(*entry)(void *),
+                                  void *arg, const char *name) __asm__("scePthreadCreate");
 
-static const char *g_logpath = 0;
-static volatile int g_logLock = 0;
+// ------------------------------------------------------------------ global state
+static volatile int g_runStage = 0;     // stage whose code is running (used by the crash handler)
+static volatile int g_where = 0;        // 0 = not in our code, else a WHERE_* value
+static volatile int g_confirmed = 0;    // current attempt already confirmed?
+static volatile int g_inCrash = 0;
+static const char *WHERE_NAME[] = { "outside plugin", "pad hook", "register hook", "flip hook",
+                                    "blur", "worker thread", "plugin_load" };
+
+static char g_res[NSTAGES + 1] = "------";   // per stage: P pass, F fail, - not tested
+static int  g_att = -1, g_unc = 0, g_launch = 0, g_target = 0, g_cap = 5;
+
+static char g_pLog[160], g_pRes[160], g_pState[160], g_pCrash[160], g_pCfg[160];
+static volatile int g_lock = 0;
+
+// feature switches (graceful degradation): each can go off on its own
+static volatile int g_padOn = 0, g_vidOn = 0, g_blurAllowed = 0, g_blurOk = 1;
+static volatile int g_combo = 0, g_comboEver = 0;
+static int g_hookedPadState = 0, g_hookedPadRead = 0, g_hookedReg = 0, g_hookedFlip = 0;
+
+static volatile int c_padState = 0, c_padRead = 0, c_padBad = 0, c_flip = 0, c_reg = 0, c_regBad = 0;
+static volatile int c_blurred = 0, c_slow = 0, c_slowRun = 0, c_bufBad = 0;
+static volatile uint64_t c_maxBlurUs = 0;
+static int g_lastH = 0;
+
+// ------------------------------------------------------------------ tiny string builder
+// (own code, no snprintf: the crash handler must not depend on libc state)
+typedef struct { char b[600]; size_t n; } Buf;
+static void B_s(Buf *o, const char *s) { while (*s && o->n + 1 < sizeof(o->b)) o->b[o->n++] = *s++; o->b[o->n] = 0; }
+static void B_h(Buf *o, uint64_t v)
+{
+    char t[20]; int n = 0;
+    do { t[n++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
+    B_s(o, "0x");
+    while (n && o->n + 1 < sizeof(o->b)) o->b[o->n++] = t[--n];
+    o->b[o->n] = 0;
+}
+static void B_d(Buf *o, int64_t v)
+{
+    char t[24]; int n = 0; uint64_t u;
+    if (v < 0) { B_s(o, "-"); u = (uint64_t)(-v); } else u = (uint64_t)v;
+    do { t[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+    while (n && o->n + 1 < sizeof(o->b)) o->b[o->n++] = t[--n];
+    o->b[o->n] = 0;
+}
+
+// ------------------------------------------------------------------ files
+static int file_append(const char *path, const char *s, size_t n)
+{
+    int fd = my_open(path, 0x209, 0x1FF);          // O_WRONLY|O_CREAT|O_APPEND
+    if (fd < 0) return -1;
+    my_write(fd, s, n); my_close(fd);
+    return 0;
+}
+static int file_replace(const char *path, const char *s, size_t n)
+{
+    int fd = my_open(path, 0x601, 0x1FF);          // O_WRONLY|O_CREAT|O_TRUNC
+    if (fd < 0) return -1;
+    my_write(fd, s, n); my_close(fd);
+    return 0;
+}
+static int file_read(const char *path, char *buf, size_t cap)
+{
+    int fd = my_open(path, 0, 0);
+    if (fd < 0) return -1;
+    long r = my_read(fd, buf, cap - 1);
+    my_close(fd);
+    if (r < 0) r = 0;
+    buf[r] = 0;
+    return (int)r;
+}
 
 static void blog_raw(const char *s)
 {
-    while (__sync_lock_test_and_set(&g_logLock, 1)) { }
+    if (!g_pLog[0]) return;
+    while (__sync_lock_test_and_set(&g_lock, 1)) { }
     char line[420];
     int n = snprintf(line, sizeof(line), "[%llu us] %s\n", (unsigned long long)my_proc_time(), s);
-    if (n > 0) {
-        if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
-        int fd = -1;
-        if (g_logpath) {
-            fd = my_open(g_logpath, 0x209, 0x1FF);          // O_WRONLY|O_CREAT|O_APPEND
-        } else {
-            fd = my_open(LOG_PATH_1, 0x209, 0x1FF);
-            if (fd >= 0) g_logpath = LOG_PATH_1;
-            else {
-                fd = my_open(LOG_PATH_2, 0x209, 0x1FF);
-                if (fd >= 0) g_logpath = LOG_PATH_2;
-            }
-        }
-        if (fd >= 0) { my_write(fd, line, (size_t)n); my_close(fd); }
-    }
-    __sync_lock_release(&g_logLock);
+    if (n > 0) { if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1; file_append(g_pLog, line, (size_t)n); }
+    __sync_lock_release(&g_lock);
+}
+#define BLOG(...) do { char _b[300]; snprintf(_b, sizeof(_b), __VA_ARGS__); blog_raw(_b); } while (0)
+
+// RLOG: line goes to the short results log AND to the detailed log.
+static void rlog_raw(const char *s)
+{
+    blog_raw(s);
+    if (!g_pRes[0]) return;
+    while (__sync_lock_test_and_set(&g_lock, 1)) { }
+    char line[420];
+    int n = snprintf(line, sizeof(line), "%s\n", s);
+    if (n > 0) { if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1; file_append(g_pRes, line, (size_t)n); }
+    __sync_lock_release(&g_lock);
+}
+#define RLOG(...) do { char _b[300]; snprintf(_b, sizeof(_b), __VA_ARGS__); rlog_raw(_b); } while (0)
+
+static void note(const char *m)
+{
+    char b[170];
+    snprintf(b, sizeof(b), "blur_screen: %s", m);
+    BLOG("NOTIFY: %s", m);
+    NotifyStatic(TEX_ICON_SYSTEM, b);
 }
 
-#ifdef V_BARE
-#define BLOG(...) do { } while (0)
-#define my_proc_time() ((uint64_t)0)   // no extra kernel imports in the bare build
-#else
-#define BLOG(...) do { char _b[300]; snprintf(_b, sizeof(_b), __VA_ARGS__); blog_raw(_b); } while (0)
-#endif
+static int init_paths(void)
+{
+    const char *dirs[2] = { DIR_MAIN, DIR_ALT };
+    for (int i = 0; i < 2; i++) {
+        char st[160];
+        snprintf(st, sizeof(st), "%sblur_screen.state", dirs[i]);
+        int fd = my_open(st, 0x209, 0x1FF);
+        if (fd < 0) continue;
+        my_close(fd);
+        snprintf(g_pState, sizeof(g_pState), "%s", st);
+        snprintf(g_pLog,   sizeof(g_pLog),   "%sblur_screen.log", dirs[i]);
+        snprintf(g_pRes,   sizeof(g_pRes),   "%sblur_screen_results.log", dirs[i]);
+        snprintf(g_pCrash, sizeof(g_pCrash), "%sblur_screen.crash", dirs[i]);
+        snprintf(g_pCfg,   sizeof(g_pCfg),   "%sblur_screen.cfg", dirs[i]);
+        return 1;
+    }
+    return 0;
+}
 
-// ---------------------------------------------------------------- blur
+// ------------------------------------------------------------------ state file
+static int tok_int(const char *b, const char *key, int def)
+{
+    const char *p = strstr(b, key);
+    if (!p) return def;
+    p += strlen(key);
+    int neg = 0, v = 0;
+    if (*p == '-') { neg = 1; p++; }
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    return neg ? -v : v;
+}
+static void save_state(void)
+{
+    char s[96];
+    int n = snprintf(s, sizeof(s), "BLUR5 res=%s att=%d unc=%d launch=%d\n", g_res, g_att, g_unc, g_launch);
+    file_replace(g_pState, s, (size_t)n);
+}
+static void load_state(void)
+{
+    char b[200];
+    if (file_read(g_pState, b, sizeof(b)) <= 0 || strncmp(b, "BLUR5", 5) != 0) return;
+    const char *p = strstr(b, "res=");
+    if (p) {
+        int ok = 1;
+        for (int i = 0; i < NSTAGES; i++) if (p[4 + i] != 'P' && p[4 + i] != 'F' && p[4 + i] != '-') ok = 0;
+        if (ok) for (int i = 0; i < NSTAGES; i++) g_res[i] = p[4 + i];
+    }
+    g_att = tok_int(b, "att=", -1);
+    g_unc = tok_int(b, "unc=", 0);
+    g_launch = tok_int(b, "launch=", 0);
+    if (g_att < -1 || g_att >= NSTAGES) g_att = -1;
+}
+
+// first untested stage; a FAILed stage means "run the stage before it"
+static int choose_target(void)
+{
+    int first = -1;
+    for (int i = 0; i < NSTAGES; i++) if (g_res[i] != 'P') { first = i; break; }
+    int t;
+    if (first < 0) t = NSTAGES - 1;
+    else if (g_res[first] == 'F') t = first > 0 ? first - 1 : 0;
+    else t = first;
+    if (t > g_cap) t = g_cap;
+    return t;
+}
+static void report_table(const char *title)
+{
+    RLOG("%s", title);
+    for (int i = 0; i < NSTAGES; i++)
+        RLOG("   stage %d  %-32s : %s", i, STAGE_NAME[i],
+             g_res[i] == 'P' ? "PASS" : g_res[i] == 'F' ? "FAIL" : "not tested yet");
+}
+
+// ------------------------------------------------------------------ safe pointer validation
+typedef int (*vq_fn)(const void *addr, int flags, void *info, size_t infoSize);
+static vq_fn g_vq = 0;
+static size_t g_vqSize = 0;
+static int g_vqOk = 0;
+typedef struct { uint64_t s, e; int pr; } Region;
+
+#define P_R 1
+#define P_W 2
+#define P_X 4
+
+static int addr_basic(uint64_t a, uint64_t n)
+{
+    if (a < 0x10000ULL) return 0;                        // null page and friends
+    if (a >= 0x800000000000ULL) return 0;                // not a canonical user address
+    if (n > 0x100000000ULL) return 0;                    // absurd size
+    if (a + n < a || a + n > 0x800000000000ULL) return 0;
+    return 1;
+}
+static int vq_query(uint64_t a, uint64_t *s, uint64_t *e, int *pr)
+{
+    uint64_t info[24];
+    memset(info, 0, sizeof(info));
+    if (!g_vq || g_vq((const void *)(uintptr_t)a, 0, info, g_vqSize) != 0) return 0;
+    *s = info[0]; *e = info[1];
+    *pr = *(int *)((char *)info + 24) & 7;
+    return 1;
+}
+// Is [p, p+n) fully mapped with the permissions in `need`? (page by page, region by region)
+static int ptr_mapped(const void *p, uint64_t n, int need)
+{
+    uint64_t a = (uint64_t)(uintptr_t)p;
+    if (!addr_basic(a, n)) return 0;
+    if (!g_vqOk) return 1;                               // checker not available: basic check only
+    if (n == 0) n = 1;
+    const uint64_t end = a + n;
+    for (int guard = 0; a < end && guard < 64; guard++) {
+        uint64_t s, e; int pr;
+        if (!vq_query(a, &s, &e, &pr)) return 0;
+        if (s > a || e <= a) return 0;
+        if ((pr & need) != need) return 0;
+        a = e;
+    }
+    return a >= end;
+}
+// same, with a one-entry cache so a hook that gets the same buffer every frame stays cheap
+static int ptr_ok_cached(Region *c, const void *p, uint64_t n, int need)
+{
+    uint64_t a = (uint64_t)(uintptr_t)p;
+    if (!addr_basic(a, n)) return 0;
+    if (!g_vqOk) return 1;
+    if (c->e && a >= c->s && a + n <= c->e && (c->pr & need) == need) return 1;
+    uint64_t s, e; int pr;
+    if (vq_query(a, &s, &e, &pr) && s <= a && a + n <= e && (pr & need) == need) { c->s = s; c->e = e; c->pr = pr; return 1; }
+    return ptr_mapped(p, n, need);
+}
+
+// ------------------------------------------------------------------ blur
+static VoBufAttr g_attr;
+static int g_attrOk = 0, g_numBufs = 0;
+static void *g_bufs[MAX_BUFS];          // only buffers that passed validation are stored here
+static uint64_t g_bufSize[MAX_BUFS];
+static Region g_bufReg[MAX_BUFS];
+
 static inline uint32_t pack_avg(uint64_t b, uint64_t g, uint64_t r, uint64_t a, uint32_t n)
 {
     b = ((b / n) * DARKEN) >> 8;
@@ -152,15 +345,10 @@ static inline uint32_t pack_avg(uint64_t b, uint64_t g, uint64_t r, uint64_t a, 
     a = a / n;
     return (uint32_t)(b | (g << 8) | (r << 16) | (a << 24));
 }
-
 static inline void accumulate(uint32_t v, uint64_t *b, uint64_t *g, uint64_t *r, uint64_t *a)
 {
-    *b += v & 0xFF;
-    *g += (v >> 8) & 0xFF;
-    *r += (v >> 16) & 0xFF;
-    *a += v >> 24;
+    *b += v & 0xFF; *g += (v >> 8) & 0xFF; *r += (v >> 16) & 0xFF; *a += v >> 24;
 }
-
 static void blur_tiled(uint32_t *px)
 {
     const uint32_t tilesX = (g_attr.pixelPitch + 7) / 8;
@@ -177,15 +365,15 @@ static void blur_tiled(uint32_t *px)
                     for (int i = 0; i < 64; i += 4) { accumulate(t[i], &b, &g, &r, &a); n++; }
                 }
             const uint32_t out = pack_avg(b, g, r, a, n);
+            const uint64_t out64 = (uint64_t)out | ((uint64_t)out << 32);
             for (uint32_t ty = by; ty < ye; ty++)
                 for (uint32_t tx = bx; tx < xe; tx++) {
-                    uint32_t *t = px + ((size_t)ty * tilesX + tx) * 64;
-                    for (int i = 0; i < 64; i++) t[i] = out;
+                    uint64_t *t = (uint64_t *)(px + ((size_t)ty * tilesX + tx) * 64);
+                    for (int i = 0; i < 32; i++) t[i] = out64;
                 }
         }
     }
 }
-
 static void blur_linear(uint32_t *px)
 {
     const uint32_t bw = BLOCK_TX * 8, bh = BLOCK_TY * 8;
@@ -205,255 +393,520 @@ static void blur_linear(uint32_t *px)
     }
 }
 
-// ---------------------------------------------------------------- diagnostics (notifications + log)
-static volatile int g_seenPad = 0, g_seenReg = 0, g_seenFlip = 0, g_lastCombo = 0;
-static volatile int c_padState = 0, c_padRead = 0, c_flip = 0, c_blurred = 0, c_reg = 0, c_noBuf = 0;
-static volatile int g_lastH = 0;
-
-static void note(const char *m)
+// Returns a reason string if the buffer description is not something we dare to touch.
+static const char *attr_problem(const VoBufAttr *a)
 {
-    char b[160];
-    snprintf(b, sizeof(b), "blur_screen: %s", m);
-    BLOG("NOTIFY: %s", m);
-#ifndef V_QUIET
-    NotifyStatic(TEX_ICON_SYSTEM, b);
-#else
-    (void)b;
-#endif
+    const uint32_t f = (uint32_t)a->pixelFormat;
+    if (f != 0x80000000u && f != 0x80002200u) return "pixel format not supported (only 8-bit RGBA formats)";
+    if (a->tilingMode != 0 && a->tilingMode != 1) return "unknown tiling mode";
+    if (a->width < 320 || a->width > 8192) return "width out of range";
+    if (a->height < 200 || a->height > 4320) return "height out of range";
+    if (a->pixelPitch < a->width || a->pixelPitch > 16384) return "pitch out of range";
+    return 0;
+}
+static uint64_t attr_bytes(const VoBufAttr *a)
+{
+    if (a->tilingMode == 0) return (uint64_t)((a->pixelPitch + 7) / 8) * ((a->height + 7) / 8) * 256ULL;
+    return (uint64_t)a->pixelPitch * a->height * 4ULL;
 }
 
-// ---------------------------------------------------------------- hooks
+static void do_blur(int32_t index)
+{
+    static int reasonLogged = 0;
+    if (index < 0 || index >= MAX_BUFS || !g_bufs[index] || !g_attrOk) {
+        if (++c_bufBad <= 5) BLOG("blur wanted but no validated buffer for index=%d (numBufs=%d)", (int)index, g_numBufs);
+        return;
+    }
+    // the memory must still be mapped and writable right now
+    if (!ptr_ok_cached(&g_bufReg[index], g_bufs[index], g_bufSize[index], P_R | P_W)) {
+        BLOG("buffer %d is no longer mapped/writable -> dropped", (int)index);
+        g_bufs[index] = 0;
+        int any = 0;
+        for (int i = 0; i < MAX_BUFS; i++) if (g_bufs[i]) any = 1;
+        if (!any) { g_blurOk = 0; RLOG("DEGRADE: blur feature disabled (no usable framebuffer left)"); }
+        return;
+    }
+    g_where = 4;
+    const uint64_t t0 = my_proc_time();
+    if (g_attr.tilingMode == 0) blur_tiled((uint32_t *)g_bufs[index]);
+    else                        blur_linear((uint32_t *)g_bufs[index]);
+    const uint64_t dt = my_proc_time() - t0;
+    g_where = 3;
+    c_blurred++;
+    if (dt > c_maxBlurUs) c_maxBlurUs = dt;
+    if (c_blurred <= 3) BLOG("blurred frame #%d index=%d took %llu us", c_blurred, (int)index, (unsigned long long)dt);
+    if (dt > SLOW_US) {
+        c_slow++;
+        if (++c_slowRun >= SLOW_MAX) {
+            g_blurOk = 0;
+            RLOG("DEGRADE: blur feature disabled (%d frames in a row slower than %d ms, last %llu us)",
+                 SLOW_MAX, SLOW_US / 1000, (unsigned long long)dt);
+        }
+    } else c_slowRun = 0;
+    (void)reasonLogged;
+}
+
+// ------------------------------------------------------------------ hooks
 static void update_combo(const uint32_t *buttons)
 {
     static uint32_t lastBtn = 0xFFFFFFFFu;
     static int btnLogs = 0;
     const uint32_t v = *buttons;
-    g_seenPad = 1;
-    if (v != lastBtn && btnLogs < 80) {
-        btnLogs++;
-        BLOG("buttons changed: 0x%08x (combo mask 0x%08x)", (unsigned)v, (unsigned)COMBO);
-    }
+    if (v != lastBtn && btnLogs < 40) { btnLogs++; BLOG("buttons changed: 0x%08x", (unsigned)v); }
     lastBtn = v;
-    g_blur = ((v & COMBO) == COMBO);
-    if (g_blur != g_lastCombo) {
-        BLOG("combo %s", g_blur ? "PRESSED" : "released");
-        if (g_blur) note("L1+L2+R1+R2 detected");
+    const int c = ((v & COMBO) == COMBO);
+    if (c != g_combo) { BLOG("combo %s", c ? "PRESSED" : "released"); if (c) g_comboEver = 1; }
+    g_combo = c;
+}
+static void pad_sample(const void *data)
+{
+    static Region reg;
+    if (!ptr_ok_cached(&reg, data, 4, P_R)) {
+        if (++c_padBad == 1) BLOG("pad data pointer %lx rejected by pointer check", (unsigned long)(uintptr_t)data);
+        if (c_padBad >= 20 && g_padOn) { g_padOn = 0; g_combo = 0; RLOG("DEGRADE: pad feature disabled (20 invalid pad pointers)"); }
+        return;
     }
-    g_lastCombo = g_blur;
+    update_combo((const uint32_t *)data);
 }
 
 int32_t scePadReadState_hook(int32_t handle, void *data)
 {
     int32_t r = HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
-    c_padState++;
-    if (r == 0 && data) update_combo((const uint32_t *)data); // first u32 = buttons
+    if (r == 0 && g_padOn) { g_where = 1; c_padState++; pad_sample(data); g_where = 0; }
     return r;
 }
-
 int32_t scePadRead_hook(int32_t handle, void *data, int32_t count)
 {
     int32_t r = HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, count);
-    c_padRead++;
-    if (r > 0 && data) update_combo((const uint32_t *)data); // first sample
+    if (r > 0 && g_padOn) { g_where = 1; c_padRead++; pad_sample(data); g_where = 0; }
     return r;
+}
+
+static void on_register(int32_t start, void *const *addrs, int32_t num, const VoBufAttr *attr)
+{
+    c_reg++;
+    const int logIt = (c_reg <= 8);
+    if (start < 0 || num <= 0 || num > MAX_BUFS || start + num > MAX_BUFS ||
+        !ptr_mapped(attr, sizeof(VoBufAttr), P_R) || !ptr_mapped(addrs, (uint64_t)num * sizeof(void *), P_R)) {
+        if (++c_regBad <= 5) BLOG("RegisterBuffers #%d rejected: bad start/num/pointers (start=%d num=%d)", c_reg, (int)start, (int)num);
+        return;
+    }
+    const VoBufAttr a = *attr;
+    if (logIt)
+        BLOG("RegisterBuffers #%d: start=%d num=%d %ux%u pitch=%u fmt=0x%x tiling=%d", c_reg, (int)start, (int)num,
+             (unsigned)a.width, (unsigned)a.height, (unsigned)a.pixelPitch, (unsigned)a.pixelFormat, (int)a.tilingMode);
+    const char *why = attr_problem(&a);
+    if (why) { if (++c_regBad <= 5) BLOG("  attr rejected: %s", why); g_attrOk = 0; return; }
+    if (start == 0) { for (int i = 0; i < MAX_BUFS; i++) { g_bufs[i] = 0; g_bufReg[i].e = 0; } g_numBufs = 0; }
+    g_attr = a; g_attrOk = 1;
+    const uint64_t sz = attr_bytes(&a);
+    int good = 0;
+    for (int i = 0; i < num; i++) {
+        void *b = addrs[i];
+        const int ok = (((uintptr_t)b & 3) == 0) && ptr_mapped(b, sz, P_R | P_W);
+        g_bufs[start + i] = ok ? b : 0;
+        g_bufSize[start + i] = sz;
+        g_bufReg[start + i].e = 0;
+        if (ok) good++;
+        if (logIt) BLOG("  buffer[%d] = 0x%lx  %s (%llu bytes)", (int)(start + i), (unsigned long)(uintptr_t)b,
+                        ok ? "valid" : "REJECTED (not mapped/writable)", (unsigned long long)sz);
+    }
+    if (start + num > g_numBufs) g_numBufs = start + num;
+    if (!good && g_blurOk) BLOG("  none of the buffers passed validation: blur will stay off");
 }
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t h, int32_t start, void *const *addrs,
                                         int32_t num, const VoBufAttr *attr)
 {
-    c_reg++;
-    if (c_reg <= 20)
-        BLOG("RegisterBuffers #%d: handle=%d start=%d num=%d addrs=%lx attr=%lx", c_reg, (int)h, (int)start,
-             (int)num, (unsigned long)(uintptr_t)addrs, (unsigned long)(uintptr_t)attr);
-    if (addrs && attr) {
-        if (c_reg <= 20)
-            BLOG("  attr: %ux%u pitch=%u fmt=0x%x tiling=%d aspect=%d", (unsigned)attr->width,
-                 (unsigned)attr->height, (unsigned)attr->pixelPitch, (unsigned)attr->pixelFormat,
-                 (int)attr->tilingMode, (int)attr->aspectRatio);
-        g_attr = *attr;
-        for (int i = 0; i < num && (start + i) < MAX_BUFS; i++) {
-            g_bufs[start + i] = addrs[i];
-            if (c_reg <= 20) BLOG("  buffer[%d] = 0x%lx", (int)(start + i), (unsigned long)(uintptr_t)addrs[i]);
-        }
-        if (start + num > g_numBufs) g_numBufs = start + num;
-        g_seenReg = 1;
-    }
+    if (g_vidOn) { g_where = 2; on_register(start, addrs, num, attr); g_where = 0; }
     return HOOK_CONTINUE(sceVideoOutRegisterBuffers,
         int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoBufAttr *),
         h, start, addrs, num, attr);
 }
-
 int32_t sceVideoOutSubmitFlip_hook(int32_t h, int32_t index, uint32_t mode, int64_t arg)
 {
-    static int skippedFmtLogged = 0;
-    c_flip++;
-    g_seenFlip = 1;
-    if (c_flip <= 3)
-        BLOG("flip #%d: handle=%d index=%d mode=%u numBufs=%d buf=0x%lx blur=%d", c_flip, (int)h, (int)index,
-             (unsigned)mode, g_numBufs,
-             (unsigned long)(uintptr_t)((index >= 0 && index < MAX_BUFS) ? g_bufs[index] : 0), (int)g_blur);
-    if (g_blur) {
-        if (index >= 0 && index < g_numBufs && g_bufs[index]) {
-            // 10-bit formats (A2R10G10B10) are skipped: byte averaging would corrupt colours.
-            const uint32_t fmt = (uint32_t)g_attr.pixelFormat;
-            if (fmt != 0x88060000u && fmt != 0x88740000u) {
-                const uint64_t t0 = my_proc_time();
-                if (g_attr.tilingMode == 0) blur_tiled((uint32_t *)g_bufs[index]);
-                else                        blur_linear((uint32_t *)g_bufs[index]);
-                const uint64_t dt = my_proc_time() - t0;
-                c_blurred++;
-                if (c_blurred <= 5)
-                    BLOG("blurred frame #%d index=%d took %llu us", c_blurred, (int)index, (unsigned long long)dt);
-            } else if (!skippedFmtLogged) {
-                skippedFmtLogged = 1;
-                BLOG("blur SKIPPED: unsupported pixel format 0x%x", (unsigned)fmt);
-            }
-        } else {
-            c_noBuf++;
-            if (c_noBuf <= 5)
-                BLOG("blur wanted but no buffer known for index=%d (numBufs=%d)", (int)index, g_numBufs);
-        }
+    if (g_vidOn) {
+        g_where = 3;
+        c_flip++;
+        if (c_flip <= 2) BLOG("flip #%d: handle=%d index=%d mode=%u blurAllowed=%d", c_flip, (int)h, (int)index, (unsigned)mode, (int)g_blurAllowed);
+        if (g_blurAllowed && g_blurOk && g_padOn && g_combo) do_blur(index);
+        g_where = 0;
     }
     return HOOK_CONTINUE(sceVideoOutSubmitFlip,
         int32_t (*)(int32_t, int32_t, uint32_t, int64_t), h, index, mode, arg);
 }
 
-// ---------------------------------------------------------------- address lookup
-static int try_dlsym(int h, const char *name, uint64_t *out)
+// ------------------------------------------------------------------ crash handler
+typedef struct { uint64_t handler; int32_t flags; int32_t pad; uint32_t mask[4]; } PsSigAction;
+typedef int (*sigaction_fn)(int sig, const PsSigAction *act, PsSigAction *old);
+typedef void (*term_fn)(int code);
+static term_fn g_term = 0;
+static const char *g_termName = "(none)";
+
+static void crash_handler(int sig, void *info, void *uctx)
 {
-    uint64_t a = 0;
-    if (sys_dynlib_dlsym(h, name, &a) == 0 && a != 0) { *out = a; return 1; }
-    return 0;
+    if (__sync_lock_test_and_set(&g_inCrash, 1)) { if (g_term) g_term(139); return; }
+    uint64_t faultAddr = 0, rip = 0; int haveInfo = 0, haveCtx = 0;
+    if (info && ptr_mapped(info, 32, P_R))   { faultAddr = *(uint64_t *)((char *)info + 24); haveInfo = 1; }
+    if (uctx && ptr_mapped(uctx, 184, P_R))  { rip = *(uint64_t *)((char *)uctx + 176); haveCtx = 1; }
+    const uint64_t base = (uint64_t)(uintptr_t)&plugin_load;
+    const int inPlugin = haveCtx && rip + 0x30000ULL >= base && rip < base + 0x30000ULL;
+    const int where = g_where;
+    const int ours = (where != 0) || inPlugin;
+
+    Buf o = { {0}, 0 };
+    B_s(&o, "!!! CRASH signal "); B_d(&o, sig);
+    B_s(&o, sig == 11 ? " (SIGSEGV)" : sig == 10 ? " (SIGBUS)" : sig == 4 ? " (SIGILL)" : sig == 8 ? " (SIGFPE)" : "");
+    B_s(&o, " stage "); B_d(&o, g_runStage);
+    B_s(&o, " where="); B_s(&o, (where >= 0 && where <= 6) ? WHERE_NAME[where] : "?");
+    B_s(&o, " fault_addr="); if (haveInfo) B_h(&o, faultAddr); else B_s(&o, "?");
+    B_s(&o, " rip="); if (haveCtx) B_h(&o, rip); else B_s(&o, "?");
+    B_s(&o, " plugin_load="); B_h(&o, base);
+    B_s(&o, " in_plugin_code="); B_s(&o, inPlugin ? "yes" : "no");
+    B_s(&o, " confirmed="); B_s(&o, g_confirmed ? "yes" : "no");
+    B_s(&o, "\n");
+    if (g_pRes[0])  file_append(g_pRes, o.b, o.n);
+    if (g_pLog[0])  file_append(g_pLog, o.b, o.n);
+
+    if ((ours || !g_confirmed) && g_pCrash[0] && g_runStage >= 0 && g_runStage < NSTAGES) {
+        char m[3] = { 'C', (char)('0' + g_runStage), 0 };
+        file_replace(g_pCrash, m, 2);
+    }
+    Buf t = { {0}, 0 };
+    B_s(&t, "    -> closing the game cleanly with "); B_s(&t, g_termName); B_s(&t, "; next launch falls back one stage\n");
+    if (g_pRes[0]) file_append(g_pRes, t.b, t.n);
+    if (g_term) g_term(139);
+    // no terminate function found: returning lets the (reset) default action end the process
 }
 
-// Looks a function up by its plain name in every loaded module (this worked on your PS4).
+// ------------------------------------------------------------------ address lookup
 static int find_symbol(const char *plain, uint64_t *out)
 {
-    for (int h = 1; h < 0x400; h++)
-        if (try_dlsym(h, plain, out)) { g_lastH = h; return 1; }
+    for (int h = 1; h < 0x400; h++) {
+        uint64_t a = 0;
+        if (sys_dynlib_dlsym(h, plain, &a) == 0 && a != 0) { *out = a; g_lastH = h; return 1; }
+    }
+    return 0;
+}
+static int find_any(const char *const *names, int n, uint64_t *out, const char **which)
+{
+    for (int i = 0; i < n; i++) if (find_symbol(names[i], out)) { *which = names[i]; return 1; }
     return 0;
 }
 
-// Imports resolved by the normal linker. The asm labels keep these names from clashing
-// with whatever prototypes the SDK headers declare.
-extern int my_pthread_create(void *thread, const void *attr, void *(*entry)(void *),
-                             void *arg, const char *name) __asm__("scePthreadCreate");
-extern int my_usleep(unsigned int us) __asm__("sceKernelUsleep");
+// ------------------------------------------------------------------ stages
+static uint64_t g_t0 = 0;
+static int g_tooLate = 0;
 
-#define LOOKUP(var, nm) do { if (!(var)) { if (find_symbol(nm, &(var))) \
-    BLOG("found " nm " at module handle %d, address 0x%lx", g_lastH, (unsigned long)(var)); } } while (0)
+static void stage_fail(int k, const char *why)
+{
+    g_res[k] = 'F'; g_att = -1; g_unc = 0;
+    save_state();
+    RLOG("STAGE %d (%s): FAIL - %s", k, STAGE_NAME[k], why);
+    RLOG("   -> only this feature is switched off, the game keeps running with the lower stages");
+    char m[150];
+    snprintf(m, sizeof(m), "stage %d FAIL (%s): %s", k, STAGE_NAME[k], why);
+    note(m);
+    g_confirmed = 1;
+    (void)g_tooLate;
+}
+static void stage_pass(int k, const char *evidence)
+{
+    g_res[k] = 'P';
+    if (g_att == k) { g_att = -1; g_unc = 0; }
+    save_state();
+    RLOG("STAGE %d (%s): PASS  %s", k, STAGE_NAME[k], evidence ? evidence : "");
+    g_confirmed = 1;
+}
 
-#define DO_HOOK(name) do { \
-    if (name) { BLOG("hooking " #name " @0x%lx ...", (unsigned long)(name)); HOOK(name); BLOG("hooked " #name); } \
-    else BLOG("SKIP " #name " (address not found)"); } while (0)
+// stage 1: pointer checker + crash handler
+static int stage1(void)
+{
+    g_runStage = 1;
+    static const char *vqN[] = { "sceKernelVirtualQuery" };
+    static const char *saN[] = { "sigaction", "_sigaction", "__sys_sigaction" };
+    static const char *exN[] = { "_exit", "exit" };
+    uint64_t a = 0; const char *w = 0;
 
-// ---------------------------------------------------------------- worker thread
-// plugin_load must return immediately (like HKCoop does). The real work - finding the
-// functions and installing the hooks - happens here, in a background thread.
+    // --- pointer checker: VirtualQuery, with a self-test on addresses we know ---
+    if (find_any(vqN, 1, &a, &w)) {
+        g_vq = (vq_fn)(uintptr_t)a;
+        static const size_t sizes[] = { 0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x80 };
+        int local = 0;
+        const void *known[3] = { (const void *)&plugin_load, (const void *)&local, (const void *)g_res };
+        const int need[3] = { P_R | P_X, P_R | P_W, P_R | P_W };
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && !g_vqOk; i++) {
+            g_vqSize = sizes[i];
+            int pass = 1;
+            for (int k = 0; k < 3; k++) {
+                uint64_t s, e; int pr;
+                const uint64_t ka = (uint64_t)(uintptr_t)known[k];
+                if (!vq_query(ka, &s, &e, &pr) || s > ka || e <= ka || (pr & need[k]) != need[k]) { pass = 0; break; }
+            }
+            if (pass) g_vqOk = 1;
+        }
+        if (g_vqOk) {
+            const int neg = ptr_mapped((const void *)0x20000, 8, P_R);   // low address: must be unmapped
+            BLOG("pointer checker: VirtualQuery self-test PASS (infoSize=0x%x), unmapped-address test %s", (unsigned)g_vqSize,
+                 neg ? "FAILED (reports mapped) -> checker disabled, basic checks only" : "PASS");
+            if (neg) g_vqOk = 0;
+        } else {
+            BLOG("pointer checker: VirtualQuery found (module handle %d) but self-test FAILED -> basic checks only", g_lastH);
+        }
+    } else {
+        BLOG("pointer checker: sceKernelVirtualQuery not found -> basic checks only (null / range)");
+    }
+    RLOG("   pointer checker: %s", g_vqOk ? "full (VirtualQuery verified)" : "basic only (null/range) - VirtualQuery unusable");
+
+    // --- terminate function for the clean exit ---
+    if (find_any(exN, 2, &a, &w)) { g_term = (term_fn)(uintptr_t)a; g_termName = w; }
+    BLOG("terminate function: %s", g_termName);
+
+    // --- signal handlers ---
+    if (!find_any(saN, 3, &a, &w)) { stage_fail(1, "sigaction not found in any module (no crash handler possible)"); return 0; }
+    BLOG("sigaction = %s @0x%lx (module %d)", w, (unsigned long)a, g_lastH);
+    if (!ptr_mapped((const void *)(uintptr_t)a, 16, P_R | P_X)) { stage_fail(1, "sigaction address failed validation"); return 0; }
+    sigaction_fn sa = (sigaction_fn)(uintptr_t)a;
+    static const int sigs[4] = { 11, 10, 4, 8 };       // SEGV BUS ILL FPE
+    int okSegv = 0, okBus = 0;
+    for (int i = 0; i < 4; i++) {
+        PsSigAction act; memset(&act, 0, sizeof(act));
+        act.handler = (uint64_t)(uintptr_t)&crash_handler;
+        act.flags = 0x40 | 0x4;                        // SA_SIGINFO | SA_RESETHAND
+        const int rc = sa(sigs[i], &act, 0);
+        BLOG("sigaction(%d) rc=%d", sigs[i], rc);
+        if (rc == 0 && sigs[i] == 11) okSegv = 1;
+        if (rc == 0 && sigs[i] == 10) okBus = 1;
+    }
+    if (!okSegv || !okBus) { stage_fail(1, "could not install SIGSEGV/SIGBUS handlers"); return 0; }
+    RLOG("   crash handler installed for SIGSEGV SIGBUS SIGILL SIGFPE, exit function: %s", g_termName);
+    return 1;
+}
+
+static int stage2(void)
+{
+    g_runStage = 2;
+    int tries = 0;
+    while (tries++ < 100) {
+        if (!sceVideoOutRegisterBuffers) find_symbol("sceVideoOutRegisterBuffers", &sceVideoOutRegisterBuffers);
+        if (!sceVideoOutSubmitFlip)      find_symbol("sceVideoOutSubmitFlip", &sceVideoOutSubmitFlip);
+        if (!scePadReadState)            find_symbol("scePadReadState", &scePadReadState);
+        if (!scePadRead)                 find_symbol("scePadRead", &scePadRead);
+        if (sceVideoOutRegisterBuffers && sceVideoOutSubmitFlip && scePadReadState && scePadRead) break;
+        if (tries <= 2 || tries % 25 == 0)
+            BLOG("lookup try %d missing: reg=%d flip=%d padstate=%d padread=%d", tries, sceVideoOutRegisterBuffers == 0,
+                 sceVideoOutSubmitFlip == 0, scePadReadState == 0, scePadRead == 0);
+        my_usleep(100 * 1000);
+    }
+    char m[120];
+    if (!(sceVideoOutRegisterBuffers && sceVideoOutSubmitFlip && scePadReadState && scePadRead)) {
+        snprintf(m, sizeof(m), "functions missing: reg=%d flip=%d padstate=%d padread=%d", sceVideoOutRegisterBuffers == 0,
+                 sceVideoOutSubmitFlip == 0, scePadReadState == 0, scePadRead == 0);
+        stage_fail(2, m);
+        return 0;
+    }
+    const uint64_t all[4] = { sceVideoOutRegisterBuffers, sceVideoOutSubmitFlip, scePadReadState, scePadRead };
+    const char *nm[4] = { "sceVideoOutRegisterBuffers", "sceVideoOutSubmitFlip", "scePadReadState", "scePadRead" };
+    for (int i = 0; i < 4; i++) {
+        BLOG("found %s @0x%lx", nm[i], (unsigned long)all[i]);
+        if (!ptr_mapped((const void *)(uintptr_t)all[i], 16, P_R | P_X)) {
+            snprintf(m, sizeof(m), "%s address 0x%lx is not executable memory", nm[i], (unsigned long)all[i]);
+            stage_fail(2, m);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int hook_one(uint64_t addr, const char *name)
+{
+    if (!addr || !ptr_mapped((const void *)(uintptr_t)addr, 16, P_R | P_X)) { BLOG("SKIP %s (address failed validation)", name); return 0; }
+    return 1;
+}
+
+static int stage3(void)
+{
+    g_runStage = 3;
+    if (hook_one(scePadReadState, "scePadReadState")) { BLOG("hooking scePadReadState ..."); HOOK(scePadReadState); g_hookedPadState = 1; BLOG("hooked"); }
+    if (hook_one(scePadRead, "scePadRead"))           { BLOG("hooking scePadRead ...");      HOOK(scePadRead);      g_hookedPadRead = 1;  BLOG("hooked"); }
+    if (!g_hookedPadState && !g_hookedPadRead) { stage_fail(3, "no pad function passed validation"); return 0; }
+    g_padOn = 1;
+    return 1;
+}
+
+static int stage4(void)
+{
+    g_runStage = 4;
+    if (!hook_one(sceVideoOutRegisterBuffers, "sceVideoOutRegisterBuffers") ||
+        !hook_one(sceVideoOutSubmitFlip, "sceVideoOutSubmitFlip")) {
+        stage_fail(4, "video functions failed validation");
+        return 0;
+    }
+    BLOG("hooking sceVideoOutRegisterBuffers ..."); HOOK(sceVideoOutRegisterBuffers); g_hookedReg = 1; BLOG("hooked");
+    BLOG("hooking sceVideoOutSubmitFlip ...");      HOOK(sceVideoOutSubmitFlip);      g_hookedFlip = 1; BLOG("hooked");
+    g_vidOn = 1;
+    return 1;
+}
+
+static void evidence(int k, char *out, size_t cap)
+{
+    if (k == 2) snprintf(out, cap, "reg/flip/pad functions found and valid");
+    else if (k == 3) snprintf(out, cap, "pad hook calls: state=%d read=%d bad=%d, combo seen=%s", c_padState, c_padRead, c_padBad, g_comboEver ? "YES" : "no (not pressed yet)");
+    else if (k == 4) snprintf(out, cap, "flips=%d registerCalls=%d bad=%d buffers=%d attr=%s %ux%u fmt=0x%x tiling=%d", c_flip, c_reg,
+                              c_regBad, g_numBufs, g_attrOk ? "ok" : "none yet", (unsigned)g_attr.width, (unsigned)g_attr.height,
+                              (unsigned)g_attr.pixelFormat, (int)g_attr.tilingMode);
+    else if (k == 5) snprintf(out, cap, "survived; blurred frames so far=%d (hold the 4 buttons now to exercise it)", c_blurred);
+    else snprintf(out, cap, "ok");
+}
+
+static void next_hint(void)
+{
+    int first = -1;
+    for (int i = 0; i < NSTAGES; i++) if (g_res[i] != 'P') { first = i; break; }
+    const int nt = choose_target();
+    if (first < 0) RLOG("ALL STAGES PASSED: the plugin is fully active");
+    else if (g_res[first] == 'F')
+        RLOG("Stage %d (%s) FAILED. Next launches keep running at stage %d (%s) so the game stays stable. "
+             "Send me the logs. To retry, delete blur_screen.state.", first, STAGE_NAME[first], nt, STAGE_NAME[nt]);
+    else RLOG("NEXT LAUNCH will test stage %d: %s", nt, STAGE_NAME[nt]);
+}
+
+// ------------------------------------------------------------------ worker thread
 static void *worker(void *arg)
 {
     (void)arg;
-    BLOG("worker: thread started");
-    my_usleep(100 * 1000);   // 0.1 s: let plugin_load return first
+    g_where = 5;
+    g_t0 = my_proc_time();
+    const int T = g_target;
+    BLOG("worker: started, target stage %d", T);
+    my_usleep(100 * 1000);     // let plugin_load return first
 
-    int tries = 0;
-    const uint64_t t0 = my_proc_time();
-    while (tries++ < 600) {   // up to ~1 minute
-        LOOKUP(sceVideoOutRegisterBuffers, "sceVideoOutRegisterBuffers");
-        LOOKUP(sceVideoOutSubmitFlip,      "sceVideoOutSubmitFlip");
-        LOOKUP(scePadReadState,            "scePadReadState");
-        LOOKUP(scePadRead,                 "scePadRead");
-        if (sceVideoOutRegisterBuffers && sceVideoOutSubmitFlip && scePadReadState && scePadRead) break;
-        if (tries <= 3 || tries % 50 == 0)
-            BLOG("worker: try %d, missing: reg=%d flip=%d padstate=%d padread=%d", tries,
-                 sceVideoOutRegisterBuffers == 0, sceVideoOutSubmitFlip == 0, scePadReadState == 0, scePadRead == 0);
-        my_usleep(100 * 1000);
+    int ok = 1;
+    if (T >= 1) { ok = stage1(); if (ok && T == 1) stage_pass(1, "(handlers installed)"); }
+    if (ok && T >= 2) ok = stage2();
+    if (ok && T >= 3) ok = stage3();
+    if (ok && T >= 4) ok = stage4();
+    if (ok && T >= 5) { g_runStage = 5; g_blurAllowed = 1; BLOG("blur enabled"); }
+    g_where = 0;
+
+    if (!ok) {
+        report_table("RESULT after failure (this launch keeps running at the lower stage):");
+        return 0;
     }
-    BLOG("worker: lookup finished after %d tries (%llu us)", tries, (unsigned long long)(my_proc_time() - t0));
+    if (T < 2) {
+        report_table("RESULT after this launch:");
+        next_hint();
+        return 0;
+    }
 
-#ifndef V_PAD_ONLY      // test build "video": only the screen hooks
-    DO_HOOK(sceVideoOutRegisterBuffers);
-    DO_HOOK(sceVideoOutSubmitFlip);
-#endif
-#ifndef V_VIDEO_ONLY    // test build "pad": only the button hooks
-    DO_HOOK(scePadReadState);
-    DO_HOOK(scePadRead);
-#endif
-    BLOG("worker: hook installation finished (variant %s)", VARIANT);
-
-    char m[128];
-    snprintf(m, sizeof(m), "v4 ready (%s). reg=%d flip=%d padstate=%d padread=%d tries=%d", VARIANT,
-             sceVideoOutRegisterBuffers != 0, sceVideoOutSubmitFlip != 0,
-             scePadReadState != 0, scePadRead != 0, tries);
+    char m[150];
+    snprintf(m, sizeof(m), "v5 launch %d: stage %d (%s) running, testing %d s", g_launch, T, STAGE_NAME[T], CONFIRM_SECS);
     note(m);
 
-    // Heartbeat: shows whether the process is still alive and which hooks are being called.
-    for (int i = 1; i <= HEARTBEATS; i++) {
-        my_usleep(2 * 1000 * 1000);
-        BLOG("heartbeat %d: padState=%d padRead=%d flips=%d registerCalls=%d blurredFrames=%d noBuf=%d blur=%d",
-             i, c_padState, c_padRead, c_flip, c_reg, c_blurred, c_noBuf, (int)g_blur);
+    int wasCombo = 0, notes = 0, exercised = 0;
+    const unsigned step = TICK_US / 8 ? TICK_US / 8 : 1;
+    for (int i = 1; i <= HEARTBEATS * 8; i++) {
+        my_usleep(step);
+        if (g_combo && !wasCombo && notes < 6) { notes++; note("L1+L2+R1+R2 detected"); }
+        wasCombo = g_combo;
+        if (T == 5 && !exercised && c_blurred >= 60) {
+            exercised = 1;
+            RLOG("BLUR EXERCISED OK: %d frames blurred, slowest %llu us, no crash", c_blurred, (unsigned long long)c_maxBlurUs);
+            note("blur worked");
+        }
+        if (!g_confirmed && (my_proc_time() - g_t0) >= (uint64_t)CONFIRM_SECS * 1000000ULL) {
+            char ev[220];
+            evidence(T, ev, sizeof(ev));
+            stage_pass(T, ev);
+            report_table("RESULT after this launch:");
+            next_hint();
+            snprintf(m, sizeof(m), "stage %d PASS (%s)", T, STAGE_NAME[T]);
+            note(m);
+        }
+        if (i % 8 == 0)
+            BLOG("heartbeat %d: padState=%d padRead=%d padBad=%d flips=%d reg=%d regBad=%d blurred=%d slow=%d combo=%d blurOk=%d",
+                 i / 8, c_padState, c_padRead, c_padBad, c_flip, c_reg, c_regBad, c_blurred, c_slow, (int)g_combo, (int)g_blurOk);
     }
-    BLOG("worker: exit");
+    BLOG("worker: exit (hooks stay active)");
     return 0;
 }
 
-#endif /* !V_MIN */
-
-#ifdef V_MIN
-// Minimal skeleton: same as the official template but with no notification.
-int32_t attr_public plugin_load(int32_t argc, const char *argv[]) { return 0; }
-int32_t attr_public plugin_unload(int32_t argc, const char *argv[]) { return 0; }
-s32 attr_module_hidden module_start(s64 argc, const void *args) { return 0; }
-s32 attr_module_hidden module_stop(s64 argc, const void *args) { return 0; }
-#else
-// ---------------------------------------------------------------- plugin entry
+// ------------------------------------------------------------------ plugin entry
 int32_t attr_public plugin_load(int32_t argc, const char *argv[])
 {
-    BLOG("==== plugin_load ENTER  version=v4-log  variant=%s  argc=%d ====", VARIANT, (int)argc);
-    for (int i = 0; i < argc && i < 4; i++)
-        BLOG("  argv[%d] = %s", i, (argv && argv[i]) ? argv[i] : "(null)");
-    BLOG("config: BLOCK_TX=%d BLOCK_TY=%d DARKEN=%d sizeof(VoBufAttr)=%d logfile=%s", BLOCK_TX, BLOCK_TY,
-         DARKEN, (int)sizeof(VoBufAttr), g_logpath ? g_logpath : "(none)");
+    g_where = 6; g_runStage = 0; g_confirmed = 0;
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
-    final_printf("[GoldHEN] Plugin Author(s): %s\n", g_pluginAuth);
+    if (!init_paths()) {
+        final_printf("[blur_screen] no writable folder for state/log -> plugin stays inactive (safe)\n");
+        g_where = 0;
+        return 0;
+    }
+    load_state();
+    g_launch++;
+    {
+        char c[64];
+        if (file_read(g_pCfg, c, sizeof(c)) > 0) {
+            g_cap = tok_int(c, "max_stage=", 5);
+            if (g_cap < 0) g_cap = 0;
+            if (g_cap > NSTAGES - 1) g_cap = NSTAGES - 1;
+        }
+    }
+    RLOG("==============================================================");
+    RLOG("blur_screen v5 (built %s %s) launch #%d  process=%s", __DATE__, __TIME__, g_launch,
+         (argc > 0 && argv && argv[0]) ? argv[0] : "?");
+    RLOG("log folder: %s   max_stage cap: %d", g_pLog, g_cap);
 
-#ifdef V_HELLO
-    BLOG("variant hello: plugin_load returns immediately, nothing else runs");
-    return 0;   // test build: does absolutely nothing
-#endif
+    // what happened last time?
+    char cb[16];
+    int crashed = 0;
+    if (file_read(g_pCrash, cb, sizeof(cb)) >= 2 && cb[0] == 'C' && cb[1] >= '0' && cb[1] < '0' + NSTAGES) {
+        const int d = cb[1] - '0';
+        g_res[d] = 'F';
+        crashed = 1;
+        RLOG("PREVIOUS LAUNCH CRASHED in stage %d (%s) -> marked FAIL (details: line starting with '!!! CRASH' above)", d, STAGE_NAME[d]);
+        file_replace(g_pCrash, "H", 1);
+        g_att = -1; g_unc = 0;
+    }
+    if (!crashed && g_att >= 0) {
+        g_unc++;
+        RLOG("previous launch never confirmed stage %d (closed too early or hard-crashed), strike %d of 2", g_att, g_unc);
+        if (g_unc >= 2) { g_res[g_att] = 'F'; RLOG("-> stage %d marked FAIL", g_att); g_att = -1; g_unc = 0; }
+    }
+
+    int prevAtt = g_att;
+    g_target = choose_target();
+    if (g_target == 0) {                  // stage 0 = this very code: file I/O works if we got here
+        g_att = 0; save_state();
+        stage_pass(0, "(state + log files writable)");
+        g_target = choose_target();
+        g_confirmed = 0;
+    }
+    const int newAtt = (g_res[g_target] != 'P') ? g_target : -1;
+    if (newAtt != prevAtt) g_unc = 0;
+    g_att = newAtt;
+    g_confirmed = (g_att < 0);
+    save_state();
+    report_table("STATE at start of this launch:");
+    RLOG("THIS LAUNCH runs up to stage %d: %s%s", g_target, STAGE_NAME[g_target], g_att < 0 ? " (already passed before)" : " (being tested now)");
 
     uint64_t thr = 0;
-    int rc = my_pthread_create(&thr, 0, worker, 0, "blur_resolve");
-    BLOG("worker thread created, rc=%d", rc);
-    final_printf("[blur_screen] worker thread rc=%d\n", rc);
-    BLOG("==== plugin_load EXIT ====");
+    const int rc = my_pthread_create(&thr, 0, worker, 0, "blur_v5");
+    BLOG("worker thread rc=%d", rc);
+    if (rc != 0 && g_target >= 1) stage_fail(g_target, "worker thread could not be created");
+    g_where = 0;
     return 0;
 }
 
 int32_t attr_public plugin_unload(int32_t argc, const char *argv[])
 {
     BLOG("plugin_unload called");
-    final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
-#ifndef V_PAD_ONLY
-    if (sceVideoOutRegisterBuffers) UNHOOK(sceVideoOutRegisterBuffers);
-    if (sceVideoOutSubmitFlip)      UNHOOK(sceVideoOutSubmitFlip);
-#endif
-#ifndef V_VIDEO_ONLY
-    if (scePadReadState)            UNHOOK(scePadReadState);
-    if (scePadRead)                 UNHOOK(scePadRead);
-#endif
+    g_padOn = 0; g_vidOn = 0; g_blurAllowed = 0;
+    if (g_hookedReg)      UNHOOK(sceVideoOutRegisterBuffers);
+    if (g_hookedFlip)     UNHOOK(sceVideoOutSubmitFlip);
+    if (g_hookedPadState) UNHOOK(scePadReadState);
+    if (g_hookedPadRead)  UNHOOK(scePadRead);
     return 0;
 }
 
-s32 attr_module_hidden module_start(s64 argc, const void *args)
-{
-    BLOG("module_start called");
-    return 0;
-}
-
-s32 attr_module_hidden module_stop(s64 argc, const void *args)
-{
-    BLOG("module_stop called");
-    return 0;
-}
-#endif /* V_MIN */
+s32 attr_module_hidden module_start(s64 argc, const void *args) { return 0; }
+s32 attr_module_hidden module_stop(s64 argc, const void *args) { return 0; }
