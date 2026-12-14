@@ -234,13 +234,13 @@ static int tok_int(const char *b, const char *key, int def)
 static void save_state(void)
 {
     char s[96];
-    int n = snprintf(s, sizeof(s), "BLUR5 res=%s att=%d unc=%d launch=%d\n", g_res, g_att, g_unc, g_launch);
+    int n = snprintf(s, sizeof(s), "BLUR6 res=%s att=%d unc=%d launch=%d\n", g_res, g_att, g_unc, g_launch);
     file_replace(g_pState, s, (size_t)n);
 }
 static void load_state(void)
 {
     char b[200];
-    if (file_read(g_pState, b, sizeof(b)) <= 0 || strncmp(b, "BLUR5", 5) != 0) return;
+    if (file_read(g_pState, b, sizeof(b)) <= 0 || strncmp(b, "BLUR6", 5) != 0) return;
     const char *p = strstr(b, "res=");
     if (p) {
         int ok = 1;
@@ -588,9 +588,24 @@ static int find_symbol(const char *plain, uint64_t *out)
     }
     return 0;
 }
-static int find_any(const char *const *names, int n, uint64_t *out, const char **which)
+typedef struct { const char *plain; const char *nid; } SymName;
+// tries: plain name, bare NID, NID#1#1, NID#2#2 in every module (libkernel only knows some of these forms)
+static int find_sym2(const SymName *n, uint64_t *out, const char **how)
 {
-    for (int i = 0; i < n; i++) if (find_symbol(names[i], out)) { *which = names[i]; return 1; }
+    static char buf[4][40];
+    const char *forms[4];
+    forms[0] = n->plain;
+    snprintf(buf[1], sizeof(buf[1]), "%s", n->nid);
+    snprintf(buf[2], sizeof(buf[2]), "%s#1#1", n->nid);
+    snprintf(buf[3], sizeof(buf[3]), "%s#2#2", n->nid);
+    forms[1] = buf[1]; forms[2] = buf[2]; forms[3] = buf[3];
+    for (int f = 0; f < 4; f++)
+        if (find_symbol(forms[f], out)) { *how = forms[f]; return 1; }
+    return 0;
+}
+static int find_any(const SymName *names, int n, uint64_t *out, const char **which)
+{
+    for (int i = 0; i < n; i++) if (find_sym2(&names[i], out, which)) return 1;
     return 0;
 }
 
@@ -623,9 +638,17 @@ static void stage_pass(int k, const char *evidence)
 static int stage1(void)
 {
     g_runStage = 1;
-    static const char *vqN[] = { "sceKernelVirtualQuery" };
-    static const char *saN[] = { "sigaction", "_sigaction", "__sys_sigaction" };
-    static const char *exN[] = { "_exit", "exit" };
+    static const SymName vqN[] = { { "sceKernelVirtualQuery", "rVjRvHJ0X6c" } };
+    static const SymName saN[] = { { "sigaction", "KiJEPEWRyUY" }, { "_sigaction", "UDCI-WazohQ" } };
+    static const SymName exN[] = { { "_exit", "6Z83sYWFlA8" }, { "exit", "uMei1W9uyNo" } };
+    {   // diagnostic: which name forms does this system accept for a function we KNOW exists?
+        uint64_t d = 0; int pl = 0, ni = 0;
+        for (int h = 1; h < 0x400 && !(pl && ni); h++) {
+            if (!pl && sys_dynlib_dlsym(h, "sceKernelUsleep", &d) == 0 && d) pl = h;
+            if (!ni && sys_dynlib_dlsym(h, "1jfXLRVzisc", &d) == 0 && d) ni = h;
+        }
+        RLOG("   diag: sceKernelUsleep found by plain name in module %d, by NID in module %d (0 = not found)", pl, ni);
+    }
     uint64_t a = 0; const char *w = 0;
 
     // --- pointer checker: VirtualQuery, with a self-test on addresses we know ---
@@ -647,24 +670,24 @@ static int stage1(void)
         }
         if (g_vqOk) {
             const int neg = ptr_mapped((const void *)0x20000, 8, P_R);   // low address: must be unmapped
-            BLOG("pointer checker: VirtualQuery self-test PASS (infoSize=0x%x), unmapped-address test %s", (unsigned)g_vqSize,
+            RLOG("   pointer checker: VirtualQuery '%s' self-test PASS (infoSize=0x%x), unmapped-address test %s", w, (unsigned)g_vqSize,
                  neg ? "FAILED (reports mapped) -> checker disabled, basic checks only" : "PASS");
             if (neg) g_vqOk = 0;
         } else {
-            BLOG("pointer checker: VirtualQuery found (module handle %d) but self-test FAILED -> basic checks only", g_lastH);
+            RLOG("   pointer checker: VirtualQuery found as '%s' (module %d) but self-test FAILED -> basic checks only", w, g_lastH);
         }
     } else {
-        BLOG("pointer checker: sceKernelVirtualQuery not found -> basic checks only (null / range)");
+        RLOG("   pointer checker: sceKernelVirtualQuery not found under any name form -> basic checks only");
     }
     RLOG("   pointer checker: %s", g_vqOk ? "full (VirtualQuery verified)" : "basic only (null/range) - VirtualQuery unusable");
 
     // --- terminate function for the clean exit ---
     if (find_any(exN, 2, &a, &w)) { g_term = (term_fn)(uintptr_t)a; g_termName = w; }
-    BLOG("terminate function: %s", g_termName);
+    RLOG("   terminate function: %s", g_termName);
 
     // --- signal handlers ---
     if (!find_any(saN, 3, &a, &w)) { RLOG("   WARNING: crash handler NOT installed - sigaction not found in any module (testing continues without it)"); return 1; }
-    BLOG("sigaction = %s @0x%lx (module %d)", w, (unsigned long)a, g_lastH);
+    RLOG("   sigaction found as '%s' @0x%lx (module %d)", w, (unsigned long)a, g_lastH);
     if (!ptr_mapped((const void *)(uintptr_t)a, 16, P_R | P_X)) { RLOG("   WARNING: crash handler NOT installed - sigaction address failed validation"); return 1; }
     sigaction_fn sa = (sigaction_fn)(uintptr_t)a;
     static const int sigs[4] = { 11, 10, 4, 8 };       // SEGV BUS ILL FPE
