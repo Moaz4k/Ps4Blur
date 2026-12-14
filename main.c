@@ -894,6 +894,24 @@ static void next_hint(void)
 }
 
 // ------------------------------------------------------------------ worker thread
+static void rescan(const char *tag)
+{
+    static const char *fns[3] = { "sceVideoOutSubmitFlip", "sceVideoOutRegisterBuffers", "scePadReadState" };
+    char b[16], line[300]; size_t len = 0;
+    int mods = -1;
+    if (&imp_modlist != 0) { static int32_t arr[300]; size_t c = 0; if (imp_modlist(arr, 300, &c) == 0) mods = (int)c; }
+    len = (size_t)snprintf(line, sizeof(line), "game files=%s modules=%d |", file_read("/app0/sce_sys/param.sfo", b, sizeof(b)) > 0 ? "YES" : "no", mods);
+    for (int f = 0; f < 3; f++) {
+        int n = 0; char hs[80]; size_t hl = 0; hs[0] = 0;
+        for (int h = 1; h < 0x400; h++) {
+            uint64_t a = 0;
+            if (sys_dynlib_dlsym(h, fns[f], &a) == 0 && a) { n++; if (hl < 60) hl += (size_t)snprintf(hs + hl, sizeof(hs) - hl, "%d@%lx ", h, (unsigned long)(a & 0xFFFFFFFFFULL)); }
+        }
+        if (len < sizeof(line) - 90) len += (size_t)snprintf(line + len, sizeof(line) - len, " %s x%d [%s]", fns[f], n, hs);
+    }
+    RLOG("RESCAN %s: %s", tag, line);
+}
+
 static void status_line(const char *tag)
 {
     RLOG("STATUS %s: padAnswered=%d padNoAnswer=%d handle=%d comboSeen=%s | flips=%d registerCalls=%d buffers=%d attr=%s %ux%u | blurred=%d",
@@ -955,7 +973,7 @@ static void *worker(void *arg)
             note(m);
         }
         if (T >= 3 && statusN < 4 && (my_proc_time() - g_t0) >= (uint64_t)statusAt[statusN] * 1000000ULL) {
-            char tag[16]; snprintf(tag, sizeof(tag), "@%ds", statusAt[statusN]); statusN++; status_line(tag);
+            char tag[16]; snprintf(tag, sizeof(tag), "@%ds", statusAt[statusN]); statusN++; status_line(tag); rescan(tag);
         }
         if (i % 500 == 0)
             BLOG("heartbeat %d: padPolls=%d padNoAnswer=%d flips=%d reg=%d regBad=%d blurred=%d slow=%d combo=%d blurOk=%d",
