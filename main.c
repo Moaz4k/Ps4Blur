@@ -663,9 +663,9 @@ static int stage1(void)
     BLOG("terminate function: %s", g_termName);
 
     // --- signal handlers ---
-    if (!find_any(saN, 3, &a, &w)) { stage_fail(1, "sigaction not found in any module (no crash handler possible)"); return 0; }
+    if (!find_any(saN, 3, &a, &w)) { RLOG("   WARNING: crash handler NOT installed - sigaction not found in any module (testing continues without it)"); return 1; }
     BLOG("sigaction = %s @0x%lx (module %d)", w, (unsigned long)a, g_lastH);
-    if (!ptr_mapped((const void *)(uintptr_t)a, 16, P_R | P_X)) { stage_fail(1, "sigaction address failed validation"); return 0; }
+    if (!ptr_mapped((const void *)(uintptr_t)a, 16, P_R | P_X)) { RLOG("   WARNING: crash handler NOT installed - sigaction address failed validation"); return 1; }
     sigaction_fn sa = (sigaction_fn)(uintptr_t)a;
     static const int sigs[4] = { 11, 10, 4, 8 };       // SEGV BUS ILL FPE
     int okSegv = 0, okBus = 0;
@@ -674,11 +674,11 @@ static int stage1(void)
         act.handler = (uint64_t)(uintptr_t)&crash_handler;
         act.flags = 0x40 | 0x4;                        // SA_SIGINFO | SA_RESETHAND
         const int rc = sa(sigs[i], &act, 0);
-        BLOG("sigaction(%d) rc=%d", sigs[i], rc);
+        RLOG("   sigaction(%d) rc=%d", sigs[i], rc);
         if (rc == 0 && sigs[i] == 11) okSegv = 1;
         if (rc == 0 && sigs[i] == 10) okBus = 1;
     }
-    if (!okSegv || !okBus) { stage_fail(1, "could not install SIGSEGV/SIGBUS handlers"); return 0; }
+    if (!okSegv || !okBus) { RLOG("   WARNING: crash handler NOT fully installed (see rc above); testing continues without it"); return 1; }
     RLOG("   crash handler installed for SIGSEGV SIGBUS SIGILL SIGFPE, exit function: %s", g_termName);
     return 1;
 }
